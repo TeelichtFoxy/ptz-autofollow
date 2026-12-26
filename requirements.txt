@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+pydantic
+opencv-python==5.1.0.95
+numpy
+onvif-zeep
+cryptography

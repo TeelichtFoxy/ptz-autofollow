@@ -1,0 +1,952 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PTZ RTSP Autofollow</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1018;
+        --panel: #131b27;
+        --line: #263448;
+        --accent: #5de0a2;
+        --text: #edf4ff;
+        --muted: #98a8bd;
+      }
+      * { box-sizing: border-box; }
+      main[hidden], #vault-screen[hidden] { display: none !important; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at top, #182436, var(--bg) 55%);
+        color: var(--text);
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+      }
+      main {
+        max-width: 1400px;
+        margin: auto;
+        padding: 24px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 300px;
+        gap: 20px;
+      }
+      h1 { margin: 0 0 14px; font-size: 22px; }
+      .panel {
+        background: rgba(19, 27, 39, 0.94);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+      }
+      .viewer { overflow: hidden; }
+      .viewer-head {
+        min-height: 56px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px 18px;
+        padding: 0 16px;
+        border-bottom: 1px solid var(--line);
+      }
+      .viewer-head h1 { margin: 0; font-size: 18px; }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .status-group {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px 14px;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #6f7d90;
+      }
+      .dot.live { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+      #stream-wrap {
+        min-height: 520px;
+        display: grid;
+        place-items: center;
+        background: #05080d;
+      }
+      #stream-stage { position: relative; max-width: 100%; }
+      #stream { display: block; width: 100%; height: 100%; }
+      #overlay { position: absolute; inset: 0; }
+      #zone-box {
+        position: absolute;
+        border: 2px solid #ff3b48;
+        box-shadow: 0 0 0 1px #1119, inset 0 0 24px #ff3b4818;
+        pointer-events: none;
+      }
+      .zone-edge {
+        position: absolute;
+        z-index: 3;
+        background: #ff3b4880;
+        touch-action: none;
+        pointer-events: auto;
+      }
+      .zone-edge:hover, .zone-edge:active { background: #ff3b48; }
+      .zone-edge.left, .zone-edge.right {
+        top: 0;
+        bottom: 0;
+        width: 12px;
+        cursor: ew-resize;
+      }
+      .zone-edge.left { left: -7px; }
+      .zone-edge.right { right: -7px; }
+      .zone-edge.top, .zone-edge.bottom {
+        left: 0;
+        right: 0;
+        height: 12px;
+        cursor: ns-resize;
+      }
+      .zone-edge.top { top: -7px; }
+      .zone-edge.bottom { bottom: -7px; }
+      #targets { position: absolute; inset: 0; pointer-events: none; }
+      .target-box {
+        position: absolute;
+        padding: 0;
+        border: 2px solid #45eda0;
+        background: #45eda00a;
+        color: #b7ffdb;
+        font-size: 11px;
+        text-shadow: 0 1px 3px #000;
+        pointer-events: auto;
+      }
+      .target-box.selected { border-color: #ffe15a; }
+      .follow-actions, .preset-actions { display: flex; gap: 8px; margin-top: 10px; }
+      .follow-actions button, .preset-actions button { min-height: 38px; flex: 1; padding: 8px; }
+      .follow-actions button.primary { width: auto; margin-top: 0; }
+      button.danger { background: #732f37; border-color: #b34854; }
+      button:disabled { cursor: not-allowed; opacity: 0.5; }
+      .hint { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+      .control-status { color: var(--accent); font-size: 12px; min-height: 18px; }
+      .empty {
+        color: var(--muted);
+        text-align: center;
+        line-height: 1.7;
+      }
+      aside { display: grid; align-content: start; gap: 16px; }
+      .section { padding: 16px; }
+      .section h2 { margin: 0 0 12px; font-size: 14px; }
+      label {
+        display: block;
+        color: var(--muted);
+        font-size: 12px;
+        margin-top: 10px;
+      }
+      input, select {
+        width: 100%;
+        margin-top: 5px;
+        padding: 9px 10px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: #0b111b;
+        color: var(--text);
+        outline: none;
+      }
+      input:focus, select:focus { border-color: var(--accent); }
+      input[type="range"] { padding: 0; accent-color: var(--accent); }
+      button.secondary { width: 100%; margin-top: 8px; padding: 8px; }
+      button {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #1b2635;
+        color: var(--text);
+        cursor: pointer;
+      }
+      button.primary {
+        width: 100%;
+        margin-top: 14px;
+        padding: 10px;
+        border-color: #4cbf8c;
+        background: #1b6f50;
+      }
+      .pad {
+        width: 210px;
+        height: 210px;
+        margin: 4px auto 10px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        grid-template-rows: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .ptz { font-size: 20px; min-height: 62px; touch-action: none; }
+      .up { grid-column: 2; }
+      .left { grid-column: 1; grid-row: 2; }
+      .stop { grid-column: 2; grid-row: 2; }
+      .right { grid-column: 3; grid-row: 2; }
+      .down { grid-column: 2; grid-row: 3; }
+      .zoom {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .zoom button { height: 44px; }
+      #message { min-height: 18px; color: var(--muted); font-size: 12px; }
+      #vault-screen {
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+      .vault-card { width: min(440px, 100%); padding: 24px; }
+      .vault-card h1 { margin-bottom: 8px; }
+      .vault-card p { color: var(--muted); font-size: 13px; line-height: 1.5; }
+      .vault-card button { width: 100%; padding: 10px; margin-top: 14px; }
+      .vault-error { min-height: 20px; color: #ff9aa2; font-size: 12px; margin-top: 10px; }
+      .vault-management { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
+      .vault-management summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+      .credential-actions { display: flex; gap: 8px; }
+      .credential-actions button { flex: 1; }
+      @media (max-width: 900px) {
+        main { grid-template-columns: 1fr; }
+        #stream-wrap { min-height: 300px; }
+      }
+    </style>
+  </head>
+  <body>
+    <section id="vault-screen">
+      <div class="panel vault-card">
+        <h1>PTZ RTSP Autofollow</h1>
+        <div id="vault-create" hidden>
+          <h2>Tresor einrichten</h2>
+          <p>Ein Master-Passwort schützt Kamera-Zugangsdaten und Einstellungen auf diesem Gerät. Mindestens 1 Zeichen. Ohne das Passwort kann der Tresor nicht wiederhergestellt werden.</p>
+          <label>Master-Passwort
+            <input id="master-create" type="password" minlength="1" autocomplete="new-password" />
+          </label>
+          <label>Master-Passwort wiederholen
+            <input id="master-confirm" type="password" minlength="1" autocomplete="new-password" />
+          </label>
+          <button id="create-vault" class="primary">Tresor erstellen</button>
+        </div>
+        <div id="vault-unlock" hidden>
+          <h2>Tresor entsperren</h2>
+          <p>Gib dein Master-Passwort ein, um Kamera und Einstellungen zu laden.</p>
+          <label>Master-Passwort
+            <input id="master-unlock" type="password" autocomplete="current-password" />
+          </label>
+          <button id="unlock-vault" class="primary">Entsperren</button>
+        </div>
+        <div id="vault-screen-error" class="vault-error" role="status"></div>
+      </div>
+    </section>
+    <main hidden>
+      <section class="panel viewer">
+        <div class="viewer-head">
+          <h1>PTZ RTSP Autofollow</h1>
+          <div class="status-group">
+            <span class="status" title="Erkennungsdauer, tatsächlicher Erkennungsabstand und erkannte Ziele">
+              <span id="tracker-dot" class="dot"></span>
+              <span id="tracker-status">Tracker wartet</span>
+            </span>
+            <span class="status">
+              <span id="ptz-dot" class="dot"></span>
+              <span id="ptz-status">PTZ Getrennt</span>
+            </span>
+            <span class="status">
+              <span id="dot" class="dot"></span>
+              <span id="status">RTSP Getrennt</span>
+            </span>
+          </div>
+        </div>
+        <div id="stream-wrap">
+          <div id="empty" class="empty">RTSP-URL konfigurieren<br />und speichern</div>
+          <div id="stream-stage" hidden>
+            <img id="stream" alt="Live-Stream" />
+            <div id="overlay">
+              <div id="zone-box">
+                <div class="zone-edge left" data-edge="left" title="Linke Begrenzung verschieben"></div>
+                <div class="zone-edge right" data-edge="right" title="Rechte Begrenzung verschieben"></div>
+                <div class="zone-edge top" data-edge="top" title="Obere Begrenzung verschieben"></div>
+                <div class="zone-edge bottom" data-edge="bottom" title="Untere Begrenzung verschieben"></div>
+              </div>
+              <div id="targets"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside>
+        <section class="panel section">
+          <h2>Kamera</h2>
+          <label>RTSP-URL
+            <input id="rtsp" placeholder="Leer lassen, um gespeicherte URL beizubehalten" />
+          </label>
+          <label>ONVIF Host
+            <input id="host" placeholder="192.168.1.50" />
+          </label>
+          <label>ONVIF Port
+            <input id="port" type="number" value="80" />
+          </label>
+          <label>Benutzer
+            <input id="username" />
+          </label>
+          <label>ONVIF-Passwort
+            <input id="password" type="password" autocomplete="new-password" placeholder="Leer lassen, um beizubehalten" />
+          </label>
+          <label>Was soll erkannt werden?
+            <select id="tracking-mode">
+              <option value="full_body">Person · Ganzkörper</option>
+              <option value="upper_body">Person · Oberkörper</option>
+              <option value="face">Gesicht</option>
+            </select>
+          </label>
+          <label>Erkennungsintervall (ms, 100–5000)
+            <input id="detection-interval" type="number" min="100" max="5000" step="100" value="500" />
+          </label>
+          <button class="primary" id="save">Verbinden</button>
+          <button class="secondary" id="show-credentials">Gespeicherte Zugangsdaten anzeigen</button>
+          <div class="credential-actions">
+            <button class="secondary danger" id="delete-rtsp">RTSP löschen</button>
+            <button class="secondary danger" id="delete-onvif">ONVIF-Passwort löschen</button>
+          </div>
+          <div id="message"></div>
+        </section>
+
+        <section class="panel section">
+          <h2>Steuerung · Ziele: <span id="people">0</span></h2>
+          <div class="control-status" id="follow-status">Auto-Follow aus</div>
+          <div class="follow-actions">
+            <button id="follow-toggle" class="primary">Auto-Follow starten</button>
+            <button id="deselect-target">Ziel lösen</button>
+          </div>
+          <p class="hint">Zum Verfolgen eine Person im Bild anklicken. Manuelle PTZ-Tasten pausieren Auto-Follow.</p>
+          <div class="pad">
+            <button class="ptz up" data-pan="0" data-tilt="0.5">▲</button>
+            <button class="ptz left" data-pan="-0.5" data-tilt="0">◀</button>
+            <button class="ptz stop" data-stop="true">■</button>
+            <button class="ptz right" data-pan="0.5" data-tilt="0">▶</button>
+            <button class="ptz down" data-pan="0" data-tilt="-0.5">▼</button>
+          </div>
+          <div class="zoom">
+            <button data-zoom="-0.5">− Zoom</button>
+            <button data-zoom="0.5">+ Zoom</button>
+          </div>
+          <label>Bewegungsgeschwindigkeit · <span id="speed-label">15%</span>
+            <input id="follow-speed" type="range" min="0.05" max="0.35" step="0.01" value="0.15" />
+          </label>
+          <label>Bei Zielverlust
+            <select id="lost-action">
+              <option value="preset">Nach Wartezeit zum Preset zurück</option>
+              <option value="hold">Position halten</option>
+            </select>
+          </label>
+          <label>Wartezeit vor Rückkehr (Sekunden)
+            <input id="lost-delay" type="number" min="1" max="30" value="3" />
+          </label>
+          <label>Rückkehr-Preset
+            <select id="preset-select">
+              <option value="">Kein Preset geladen</option>
+            </select>
+          </label>
+          <div class="preset-actions">
+            <button id="save-preset">Aktuelle Position speichern</button>
+            <button id="goto-preset">Preset anfahren</button>
+          </div>
+          <button class="primary" id="save-follow-settings">Follow-Einstellungen speichern</button>
+          <p class="hint">Rotes Rechteck: Zielrahmen sollen vollständig darin bleiben. Ist die Person zu groß, zoomt die Kamera vorsichtig heraus.</p>
+        </section>
+        <section class="panel section">
+          <h2>Tresor</h2>
+          <button class="secondary" id="lock-vault">Tresor sperren</button>
+          <details class="vault-management">
+            <summary>Master-Passwort ändern oder Tresor löschen</summary>
+            <label>Aktuelles Master-Passwort
+              <input id="master-current" type="password" autocomplete="current-password" />
+            </label>
+            <label>Neues Master-Passwort (mindestens 1 Zeichen)
+              <input id="master-new" type="password" minlength="1" autocomplete="new-password" />
+            </label>
+            <label>Neues Master-Passwort wiederholen
+              <input id="master-new-confirm" type="password" minlength="1" autocomplete="new-password" />
+            </label>
+            <button class="secondary" id="change-master">Master-Passwort ändern</button>
+            <button class="secondary danger" id="delete-vault">Tresor dauerhaft löschen</button>
+          </details>
+          <p class="hint">Der Tresor liegt verschlüsselt im Benutzer-Konfigurationsordner dieses Betriebssystems. Er wird beim Start nicht automatisch entsperrt.</p>
+        </section>
+      </aside>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const SETTINGS_KEY = "ptz-rtsp-autofollow.settings.v1";
+      let settingsLoaded = false;
+      let followSettingsLoaded = false;
+      let zone = { left: 0.3, top: 0.15, right: 0.7, bottom: 0.85 };
+      let draggingEdge = null;
+      let pendingPresetToken = "";
+      let presetsLoaded = false;
+      let lastOnvifConfigured = false;
+
+      function readLegacySettings() {
+        try {
+          const raw = localStorage.getItem(SETTINGS_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch (error) {
+          throw new Error(`Alte Browser-Einstellungen konnten nicht gelesen werden: ${error.message}`);
+        }
+      }
+
+      async function loadVaultConfig() {
+        const response = await fetch("/api/vault/config");
+        const config = await response.json();
+        if (!response.ok) throw new Error(config.detail || "Tresor-Einstellungen konnten nicht geladen werden");
+        $("host").value = config.onvif_host;
+        $("port").value = config.onvif_port;
+        $("username").value = config.onvif_username;
+        $("tracking-mode").value = config.tracking_mode;
+        $("detection-interval").value = config.detection_interval_ms;
+        $("rtsp").placeholder = config.rtsp_saved
+          ? "Gespeichert — leer lassen, um beizubehalten"
+          : "rtsp://user:pass@camera/stream";
+        $("password").placeholder = config.onvif_password_saved
+          ? "Gespeichert — leer lassen, um beizubehalten"
+          : "ONVIF-Passwort";
+        zone = config.zone;
+        $("follow-speed").value = config.follow_speed;
+        $("speed-label").textContent = `${Math.round(config.follow_speed * 100)}%`;
+        $("lost-action").value = config.lost_target_action;
+        $("lost-delay").value = config.lost_target_delay_seconds;
+        pendingPresetToken = config.preset_token || "";
+        settingsLoaded = true;
+        followSettingsLoaded = true;
+        drawZone();
+        if (config.onvif_host) await loadPresets();
+      }
+
+      async function showApp() {
+        $("vault-screen").hidden = true;
+        document.querySelector("main").hidden = false;
+        try {
+          await loadVaultConfig();
+          await refreshStatus();
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      }
+
+      async function initializeVaultScreen() {
+        try {
+          const response = await fetch("/api/vault/status");
+          const status = await response.json();
+          if (!response.ok) throw new Error(status.detail || "Tresorstatus konnte nicht geladen werden");
+          if (status.unlocked) {
+            await showApp();
+            return;
+          }
+          $("vault-create").hidden = status.has_vault;
+          $("vault-unlock").hidden = !status.has_vault;
+        } catch (error) {
+          $("vault-screen-error").textContent = error.message;
+        }
+      }
+
+      async function sendJson(url, body) {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          if (typeof data.detail === "string") throw new Error(data.detail);
+          if (Array.isArray(data.detail)) {
+            const labels = {
+              master_password: "Master-Passwort",
+              confirmation: "Bestätigung",
+              current_password: "Aktuelles Master-Passwort",
+              new_password: "Neues Master-Passwort",
+            };
+            const messages = data.detail.map((issue) => {
+              const location = Array.isArray(issue.loc) ? issue.loc : [];
+              const field = location[location.length - 1];
+              const label = labels[field] || "Eingabe";
+              if (issue.type === "string_too_short") {
+                return `${label} darf nicht leer sein`;
+              }
+              if (issue.type === "missing") return `${label} fehlt`;
+              return `${label}: ${issue.msg || "ungültig"}`;
+            });
+            throw new Error(messages.join("; "));
+          }
+          throw new Error("Anfrage fehlgeschlagen");
+        }
+        return data;
+      }
+
+      function fitStage(width, height) {
+        if (!width || !height) return;
+        const ratio = width / height;
+        const availableWidth = $("stream-wrap").clientWidth;
+        const availableHeight = Math.max(240, window.innerHeight - 180);
+        const stageWidth = Math.min(availableWidth, availableHeight * ratio);
+        $("stream-stage").style.width = `${stageWidth}px`;
+        $("stream-stage").style.height = `${stageWidth / ratio}px`;
+      }
+
+      function drawZone() {
+        const box = $("zone-box");
+        box.style.left = `${zone.left * 100}%`;
+        box.style.top = `${zone.top * 100}%`;
+        box.style.width = `${(zone.right - zone.left) * 100}%`;
+        box.style.height = `${(zone.bottom - zone.top) * 100}%`;
+      }
+
+      async function saveFollowSettings() {
+        try {
+          await sendJson("/api/follow/config", {
+            zone,
+            speed: Number($("follow-speed").value),
+            lost_target_action: $("lost-action").value,
+            lost_target_delay_seconds: Number($("lost-delay").value),
+            preset_token: $("preset-select").value || pendingPresetToken || null,
+          });
+          $("message").textContent = "Follow-Einstellungen im Tresor gespeichert";
+          return "";
+        } catch (error) {
+          $("message").textContent = error.message;
+          return error.message;
+        }
+      }
+
+      document.querySelectorAll(".zone-edge").forEach((edge) => {
+        edge.addEventListener("pointerdown", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          draggingEdge = edge.dataset.edge;
+          edge.setPointerCapture(event.pointerId);
+        });
+        edge.addEventListener("pointermove", (event) => {
+          if (draggingEdge !== edge.dataset.edge) return;
+          const bounds = $("overlay").getBoundingClientRect();
+          const x = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+          const y = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
+          if (draggingEdge === "left") zone.left = Math.min(x, zone.right - 0.1);
+          if (draggingEdge === "right") zone.right = Math.max(x, zone.left + 0.1);
+          if (draggingEdge === "top") zone.top = Math.min(y, zone.bottom - 0.1);
+          if (draggingEdge === "bottom") zone.bottom = Math.max(y, zone.top + 0.1);
+          drawZone();
+        });
+        const finishDrag = () => {
+          if (draggingEdge !== edge.dataset.edge) return;
+          draggingEdge = null;
+          saveFollowSettings();
+        };
+        edge.addEventListener("pointerup", finishDrag);
+        edge.addEventListener("pointercancel", finishDrag);
+      });
+
+      function renderTargets(targets, width, height, selectedId) {
+        const layer = $("targets");
+        layer.replaceChildren();
+        if (!width || !height) return;
+        for (const target of targets) {
+          const button = document.createElement("button");
+          button.className = `target-box${target.id === selectedId ? " selected" : ""}`;
+          button.style.left = `${target.x / width * 100}%`;
+          button.style.top = `${target.y / height * 100}%`;
+          button.style.width = `${target.w / width * 100}%`;
+          button.style.height = `${target.h / height * 100}%`;
+          button.textContent = `#${target.id}`;
+          button.title = `Ziel #${target.id} auswählen`;
+          button.addEventListener("click", async (event) => {
+            event.stopPropagation();
+            try {
+              await sendJson("/api/follow/target", { target_id: target.id });
+              $("message").textContent = `Ziel #${target.id} ausgewählt`;
+            } catch (error) {
+              $("message").textContent = error.message;
+            }
+          });
+          layer.append(button);
+        }
+      }
+
+      async function loadPresets() {
+        presetsLoaded = true;
+        try {
+          const response = await fetch("/api/ptz/presets");
+          const presets = await response.json();
+          if (!response.ok) throw new Error(presets.detail || "Presets konnten nicht geladen werden");
+          const select = $("preset-select");
+          select.replaceChildren(new Option("Kein Preset", ""));
+          for (const preset of presets) {
+            select.add(new Option(preset.name, preset.token));
+          }
+          const desired = pendingPresetToken || select.value;
+          if ([...select.options].some((option) => option.value === desired)) {
+            select.value = desired;
+          }
+          if (followSettingsLoaded && !select.value && presets.length) {
+            select.value = presets[0].token;
+          }
+          const selected = select.value;
+          if (followSettingsLoaded && selected !== pendingPresetToken) {
+            pendingPresetToken = selected;
+            await saveFollowSettings();
+          }
+          return "";
+        } catch (error) {
+          $("message").textContent = error.message;
+          return error.message;
+        }
+      }
+
+      $("save").addEventListener("click", async () => {
+        $("message").textContent = "";
+        try {
+          await sendJson("/api/config", {
+            rtsp_url: $("rtsp").value,
+            onvif_host: $("host").value,
+            onvif_port: Number($("port").value),
+            onvif_username: $("username").value,
+            onvif_password: $("password").value,
+            tracking_mode: $("tracking-mode").value,
+            detection_interval_ms: Number($("detection-interval").value),
+          });
+          $("rtsp").value = "";
+          $("password").value = "";
+          $("stream-stage").hidden = false;
+          $("empty").hidden = true;
+          $("stream").src = "/stream?" + Date.now();
+          presetsLoaded = false;
+          const presetError = $("host").value.trim() ? await loadPresets() : "";
+          const settingsError = await saveFollowSettings();
+          await loadVaultConfig();
+          $("message").textContent = presetError
+            ? `Kamera verbunden, Presets konnten nicht geladen werden: ${presetError}`
+            : settingsError || "Konfiguration gespeichert";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      async function ptz(command) {
+        try {
+          await sendJson("/api/ptz", command);
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      }
+
+      async function stopPtz() {
+        await ptz({ stop: true });
+      }
+
+      document.querySelectorAll("[data-pan], [data-tilt], [data-zoom], [data-stop]")
+        .forEach((button) => {
+          const start = (event) => {
+            event.preventDefault();
+            if (button.dataset.stop === "true") {
+              stopPtz();
+            } else {
+              ptz({
+                pan: Number(button.dataset.pan || 0),
+                tilt: Number(button.dataset.tilt || 0),
+                zoom: Number(button.dataset.zoom || 0),
+              });
+            }
+          };
+          const stop = () => stopPtz();
+          button.addEventListener("pointerdown", start);
+          button.addEventListener("pointerup", stop);
+          button.addEventListener("pointerleave", stop);
+        });
+
+      $("follow-toggle").addEventListener("click", async () => {
+        const enabled = $("follow-toggle").dataset.enabled !== "true";
+        try {
+          await sendJson("/api/follow", { enabled });
+          $("message").textContent = enabled ? "Auto-Follow gestartet" : "Auto-Follow pausiert";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("deselect-target").addEventListener("click", async () => {
+        try {
+          await sendJson("/api/follow/target", { target_id: null });
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("save-follow-settings").addEventListener("click", saveFollowSettings);
+      $("create-vault").addEventListener("click", async () => {
+        $("vault-screen-error").textContent = "";
+        try {
+          const password = $("master-create").value;
+          if (!password) throw new Error("Bitte ein Master-Passwort eingeben");
+          if (password !== $("master-confirm").value) {
+            throw new Error("Master-Passwörter stimmen nicht überein");
+          }
+          const hasLegacy = localStorage.getItem(SETTINGS_KEY) !== null;
+          const legacy = readLegacySettings();
+          await sendJson("/api/vault/create", {
+            master_password: password,
+            confirmation: $("master-confirm").value,
+            legacy_settings: legacy,
+          });
+          if (hasLegacy) localStorage.removeItem(SETTINGS_KEY);
+          $("master-create").value = "";
+          $("master-confirm").value = "";
+          await showApp();
+        } catch (error) {
+          $("vault-screen-error").textContent = error.message;
+        }
+      });
+
+      $("unlock-vault").addEventListener("click", async () => {
+        $("vault-screen-error").textContent = "";
+        try {
+          await sendJson("/api/vault/unlock", {
+            master_password: $("master-unlock").value,
+          });
+          $("master-unlock").value = "";
+          let migrationWarning = "";
+          try {
+            const hasLegacy = localStorage.getItem(SETTINGS_KEY) !== null;
+            const legacy = readLegacySettings();
+            if (legacy) {
+              await sendJson("/api/vault/import-legacy", { settings: legacy });
+            }
+            if (hasLegacy) localStorage.removeItem(SETTINGS_KEY);
+          } catch (error) {
+            migrationWarning = `Alte Browserdaten wurden nicht migriert: ${error.message}`;
+          }
+          await showApp();
+          if (migrationWarning) $("message").textContent = migrationWarning;
+        } catch (error) {
+          $("vault-screen-error").textContent = error.message;
+        }
+      });
+
+      $("show-credentials").addEventListener("click", async () => {
+        const masterPassword = window.prompt("Master-Passwort zum Anzeigen der gespeicherten Zugangsdaten:");
+        if (masterPassword === null) return;
+        try {
+          const credentials = await sendJson("/api/vault/reveal", { master_password: masterPassword });
+          $("rtsp").value = credentials.rtsp_url;
+          $("password").value = credentials.onvif_password;
+          $("message").textContent = "Zugangsdaten wurden nur für diese Sitzung angezeigt";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      async function deleteCredential(kind) {
+        const label = kind === "rtsp" ? "RTSP-URL" : "ONVIF-Passwort";
+        if (!window.confirm(`${label} dauerhaft aus dem Tresor löschen?`)) return;
+        try {
+          await sendJson("/api/vault/credentials/delete", { kind });
+          if (kind === "rtsp") $("rtsp").value = "";
+          else $("password").value = "";
+          await loadVaultConfig();
+          $("message").textContent = `${label} aus dem Tresor gelöscht`;
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      }
+      $("delete-rtsp").addEventListener("click", () => deleteCredential("rtsp"));
+      $("delete-onvif").addEventListener("click", () => deleteCredential("onvif"));
+
+      $("lock-vault").addEventListener("click", async () => {
+        try {
+          const result = await sendJson("/api/vault/lock", {});
+          $("rtsp").value = "";
+          $("password").value = "";
+          $("master-current").value = "";
+          $("master-new").value = "";
+          $("master-new-confirm").value = "";
+          document.querySelector("main").hidden = true;
+          $("vault-screen").hidden = false;
+          $("master-unlock").value = "";
+          $("vault-screen-error").textContent = result.warning;
+          await initializeVaultScreen();
+          if (result.warning) $("vault-screen-error").textContent = result.warning;
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("change-master").addEventListener("click", async () => {
+        try {
+          if (!$("master-new").value) {
+            throw new Error("Bitte ein neues Master-Passwort eingeben");
+          }
+          if ($("master-new").value !== $("master-new-confirm").value) {
+            throw new Error("Neue Master-Passwörter stimmen nicht überein");
+          }
+          await sendJson("/api/vault/change-password", {
+            current_password: $("master-current").value,
+            new_password: $("master-new").value,
+            confirmation: $("master-new-confirm").value,
+          });
+          $("master-current").value = "";
+          $("master-new").value = "";
+          $("master-new-confirm").value = "";
+          $("message").textContent = "Master-Passwort geändert";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("delete-vault").addEventListener("click", async () => {
+        const masterPassword = $("master-current").value || window.prompt("Master-Passwort zum Löschen des gesamten Tresors:");
+        if (masterPassword === null || !masterPassword) return;
+        if (!window.confirm("Tresor und alle darin gespeicherten Kamera-Einstellungen dauerhaft löschen?")) return;
+        try {
+          const result = await sendJson("/api/vault/delete", { master_password: masterPassword });
+          localStorage.removeItem(SETTINGS_KEY);
+          $("master-current").value = "";
+          $("master-new").value = "";
+          $("master-new-confirm").value = "";
+          document.querySelector("main").hidden = true;
+          $("vault-screen").hidden = false;
+          $("vault-screen-error").textContent = result.warning
+            ? `Tresor gelöscht. ${result.warning}`
+            : "Tresor gelöscht. Du kannst einen neuen Tresor einrichten.";
+          $("vault-create").hidden = false;
+          $("vault-unlock").hidden = true;
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+      $("follow-speed").addEventListener("input", () => {
+        $("follow-speed").title = `${$("follow-speed").value}`;
+        $("speed-label").textContent = `${Math.round(Number($("follow-speed").value) * 100)}%`;
+      });
+      ["follow-speed", "lost-action", "lost-delay", "preset-select"]
+        .forEach((id) => $(id).addEventListener("change", saveFollowSettings));
+
+      $("save-preset").addEventListener("click", async () => {
+        const name = window.prompt("Name für die aktuelle Kameraposition:");
+        if (!name?.trim()) return;
+        try {
+          const result = await sendJson("/api/ptz/presets/save", { name: name.trim() });
+          pendingPresetToken = result.token;
+          presetsLoaded = false;
+          await loadPresets();
+          $("preset-select").value = result.token;
+          await saveFollowSettings();
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("goto-preset").addEventListener("click", async () => {
+        if (!$("preset-select").value) {
+          $("message").textContent = "Bitte zuerst ein Preset auswählen";
+          return;
+        }
+        try {
+          await sendJson("/api/ptz/presets/goto", { token: $("preset-select").value });
+          $("message").textContent = "Preset wird angefahren";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      async function refreshStatus() {
+        try {
+          const response = await fetch("/api/status");
+          if (!response.ok) throw new Error(`Statusabfrage fehlgeschlagen (${response.status})`);
+          const status = await response.json();
+          if (!settingsLoaded) {
+            $("tracking-mode").value = status.tracking_mode;
+            $("detection-interval").value = status.detection_interval_ms;
+            settingsLoaded = true;
+          }
+          if (!followSettingsLoaded) {
+            zone = status.zone;
+            $("follow-speed").value = status.follow_speed;
+            $("speed-label").textContent = `${Math.round(status.follow_speed * 100)}%`;
+            $("lost-action").value = status.lost_target_action;
+            $("lost-delay").value = status.lost_target_delay_seconds;
+            pendingPresetToken = status.fallback_preset_token || "";
+            followSettingsLoaded = true;
+            drawZone();
+          }
+          $("dot").classList.toggle("live", status.connected);
+          $("status").textContent = status.connected
+            ? `${status.width}×${status.height} · ${Math.round(status.fps)} fps`
+            : `RTSP ${status.error || "Getrennt"}`;
+          $("ptz-dot").classList.toggle("live", status.ptz_connected);
+          $("ptz-status").textContent = status.ptz_connected
+            ? "PTZ Verbunden"
+            : `PTZ ${status.ptz_error || "Getrennt"}`;
+          $("tracker-dot").classList.toggle("live", status.connected && !status.detection_error);
+          if (status.detection_error) {
+            $("tracker-status").textContent = status.detection_error;
+          } else if (status.connected && status.detection_last_at > 0) {
+            const modeLabels = {
+              full_body: "Ganzkörper",
+              upper_body: "Oberkörper",
+              face: "Gesicht",
+            };
+            const cycle = status.detection_cycle_ms > 0
+              ? `${Math.round(status.detection_cycle_ms)} ms Abstand`
+              : `alle ${status.detection_interval_ms} ms`;
+            $("tracker-status").textContent =
+              `${modeLabels[status.tracking_mode]} · ` +
+              `${Math.round(status.detection_duration_ms)} ms · ${cycle} · ` +
+              `${status.people} Ziele`;
+          } else {
+            $("tracker-status").textContent = status.connected
+              ? "Tracker startet"
+              : "Tracker wartet auf RTSP";
+          }
+          $("people").textContent = status.people;
+          $("follow-status").textContent = status.follow_error
+            ? `${status.follow_state} · ${status.follow_error}`
+            : `${status.follow_state}${status.selected_target_id ? ` · Ziel #${status.selected_target_id}` : ""}`;
+          $("follow-toggle").dataset.enabled = status.follow_enabled ? "true" : "false";
+          $("follow-toggle").textContent = status.follow_enabled
+            ? "Auto-Follow pausieren"
+            : "Auto-Follow starten";
+          $("follow-toggle").classList.toggle("danger", status.follow_enabled);
+          renderTargets(status.targets, status.width, status.height, status.selected_target_id);
+          if (status.rtsp_configured) {
+            $("stream-stage").hidden = false;
+            $("empty").hidden = true;
+            if (!status.connected && !$("stream").getAttribute("src")) {
+              $("stream").src = "/stream?" + Date.now();
+            }
+            fitStage(status.width || 16, status.height || 9);
+          } else {
+            $("stream-stage").hidden = true;
+            $("empty").hidden = false;
+          }
+          if (status.onvif_configured && !lastOnvifConfigured && !presetsLoaded) {
+            lastOnvifConfigured = true;
+            await loadPresets();
+          }
+          lastOnvifConfigured = status.onvif_configured;
+        } catch (error) {
+          $("tracker-status").textContent = "Status nicht erreichbar";
+          $("message").textContent = error.message;
+        }
+      }
+
+      setInterval(refreshStatus, 1000);
+      window.addEventListener("resize", () => {
+        fitStage(Number($("stream").dataset.width), Number($("stream").dataset.height));
+      });
+      $("stream").addEventListener("load", () => {
+        $("stream").dataset.width = $("stream").naturalWidth;
+        $("stream").dataset.height = $("stream").naturalHeight;
+        fitStage($("stream").naturalWidth, $("stream").naturalHeight);
+      });
+      drawZone();
+      initializeVaultScreen();
+    </script>
+  </body>
+</html>
