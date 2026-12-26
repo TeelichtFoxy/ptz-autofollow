@@ -39,10 +39,13 @@ Danach: http://localhost:8765
 
 RTSP/ONVIF, Erkennungsziel (Ganzkörper, Oberkörper oder Gesicht) und
 Erkennungsintervall (100 bis 5000 ms) lassen sich in der Web-Oberfläche
-konfigurieren. Das YOLO11n-Personenmodell und das YuNet-Gesichtsmodell werden
-bei erster Verwendung mit SHA-256-Prüfung heruntergeladen und in einem
-plattformgerechten lokalen Cache gespeichert. Bilder und RTSP-Daten werden
-nicht an einen Erkennungsdienst übertragen.
+konfigurieren. Die Erkennungsmodelle werden bei erster Verwendung mit
+SHA-256-Prüfung heruntergeladen und in einem plattformgerechten lokalen Cache
+gespeichert. Für Personen sind YOLO11n und MediaPipe Person auswählbar;
+Gesichter verwenden YuNet. Der durchsuchbare
+Modellkatalog enthält nur geprüfte, kompatible Einträge und lädt keine
+beliebigen Dateien aus dem Internet. Bilder und RTSP-Daten werden nicht an
+einen Erkennungsdienst übertragen.
 
 Beim ersten Öffnen wird ein Tresor mit Master-Passwort eingerichtet. Kamera-
 Zugangsdaten und App-Einstellungen werden mit Fernet (AES-128-CBC/HMAC) und
@@ -99,10 +102,11 @@ der Tresor entsperrt ist. Für Zugriff aus einem vertrauenswürdigen LAN kann
 authentifizierender Reverse Proxy erforderlich. Den PTZ-Zugriff nicht ungeprüft
 ins Internet freigeben.
 
-Das YOLO11n-Modell unterliegt AGPL-3.0, YuNet MIT. Vor einer Weitergabe oder
-kommerziellen Nutzung die [Ultralytics-Modelllizenz](https://github.com/ultralytics/ultralytics/blob/main/LICENSE)
-und die [YuNet-Lizenz](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
-prüfen.
+YOLO11n unterliegt AGPL-3.0, MediaPipe Person Apache-2.0 und YuNet MIT. Vor
+einer Weitergabe oder kommerziellen Nutzung die
+[Ultralytics-Modelllizenz](https://github.com/ultralytics/ultralytics/blob/main/LICENSE)
+und die jeweiligen Modell-Lizenzen im
+[OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models) prüfen.
 
 ## Tests
 

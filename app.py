@@ -46,10 +46,45 @@ else:
     CONFIG_ROOT = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
 VAULT_PATH = CONFIG_ROOT / "ptz-rtsp-autofollow" / "vault.json"
 VAULT_ITERATIONS = 600_000
-YOLO_URL = "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.onnx"
-YOLO_SHA256 = "634279b40c07c6391472c51ad45b81ebc48706a9a1fe72dd3396322acd0c053b"
-FACE_URL = "https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
-FACE_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+DEFAULT_PERSON_MODEL_ID = "yolo11n"
+FACE_MODEL_ID = "yunet_face"
+MODEL_CATALOG = {
+    "yolo11n": {
+        "name": "YOLO11n",
+        "target": "person",
+        "description": "Vielseitiger COCO-Personendetektor mit 640-Pixel-Eingabe.",
+        "license": "AGPL-3.0",
+        "filename": "yolo11n.onnx",
+        "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.onnx",
+        "sha256": "634279b40c07c6391472c51ad45b81ebc48706a9a1fe72dd3396322acd0c053b",
+    },
+    "mediapipe_person": {
+        "name": "MediaPipe Person",
+        "target": "person",
+        "description": "Kompakter, auf Personen spezialisierter OpenCV-Zoo-Detektor.",
+        "license": "Apache-2.0",
+        "filename": "person_detection_mediapipe_2023mar.onnx",
+        "url": (
+            "https://github.com/opencv/opencv_zoo/raw/"
+            "48b10fa505aeb51fbd127fc60a5c660040e823b7/models/"
+            "person_detection_mediapipe/person_detection_mediapipe_2023mar.onnx"
+        ),
+        "sha256": "47fd5599d6fa17608f03e0eb0ae230baa6e597d7e8a2c8199fe00abea55a701f",
+    },
+    "yunet_face": {
+        "name": "YuNet Face",
+        "target": "face",
+        "description": "Leichter OpenCV-Gesichtsdetektor für die Gesichts-Option.",
+        "license": "MIT",
+        "filename": "face_detection_yunet_2023mar.onnx",
+        "url": (
+            "https://github.com/opencv/opencv_zoo/raw/"
+            "48b10fa505aeb51fbd127fc60a5c660040e823b7/"
+            "models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+        ),
+        "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    },
+}
 
 
 class CameraConfig(BaseModel):
@@ -60,6 +95,7 @@ class CameraConfig(BaseModel):
     onvif_password: str = ""
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
     detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
 
 
 class PTZCommand(BaseModel):
@@ -114,6 +150,7 @@ class VaultSettings(BaseModel):
     onvif_password: str = ""
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
     detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
     lost_target_action: Literal["hold", "preset"] = "preset"
@@ -135,6 +172,7 @@ class LegacyBrowserSettings(BaseModel):
     camera: BrowserCameraSettings | None = None
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
     detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
     lost_target_action: Literal["hold", "preset"] = "preset"
@@ -214,6 +252,7 @@ onvif_username = ONVIF_USERNAME
 onvif_password = ONVIF_PASSWORD
 tracking_mode = "full_body"
 detection_interval_ms = 500
+person_model_id = DEFAULT_PERSON_MODEL_ID
 follow_zone = Zone().model_dump()
 follow_speed = 0.15
 lost_target_action = "preset"
@@ -233,6 +272,7 @@ vault_data = VaultSettings(
     onvif_password=ONVIF_PASSWORD,
 ).model_dump()
 person_net = None
+person_net_id = None
 face_detector = None
 model_lock = threading.Lock()
 ptz_cache = None
@@ -334,7 +374,7 @@ def decrypt_vault(password):
 
 def apply_vault_settings(settings, key=None, salt=None):
     global rtsp_url, onvif_host, onvif_port, onvif_username, onvif_password
-    global tracking_mode, detection_interval_ms, follow_zone, follow_speed
+    global tracking_mode, detection_interval_ms, person_model_id, follow_zone, follow_speed
     global lost_target_action, lost_target_delay_seconds, fallback_preset_token
     global selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
     validated = VaultSettings.model_validate(settings)
@@ -353,6 +393,7 @@ def apply_vault_settings(settings, key=None, salt=None):
     onvif_password = validated.onvif_password
     tracking_mode = validated.tracking_mode
     detection_interval_ms = validated.detection_interval_ms
+    person_model_id = validated.person_model_id
     follow_zone = validated.zone.model_dump()
     follow_speed = validated.follow_speed
     lost_target_action = validated.lost_target_action
@@ -382,7 +423,7 @@ def verify_master_password(password):
 
 def clear_unlocked_settings():
     global rtsp_url, onvif_host, onvif_port, onvif_username, onvif_password
-    global tracking_mode, detection_interval_ms, follow_zone, follow_speed
+    global tracking_mode, detection_interval_ms, person_model_id, follow_zone, follow_speed
     global lost_target_action, lost_target_delay_seconds, fallback_preset_token
     global selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
     global capture, latest_frame, ptz_cache, ptz_cache_key
@@ -421,6 +462,7 @@ def clear_unlocked_settings():
     onvif_password = ""
     tracking_mode = "full_body"
     detection_interval_ms = 500
+    person_model_id = DEFAULT_PERSON_MODEL_ID
     with vault_lock:
         vault_key = None
         vault_salt = None
@@ -467,6 +509,7 @@ async def create_vault(request: VaultCreate):
         settings.update(
             tracking_mode=legacy.tracking_mode,
             detection_interval_ms=legacy.detection_interval_ms,
+            person_model_id=legacy.person_model_id,
             zone=legacy.zone.model_dump(),
             follow_speed=legacy.follow_speed,
             lost_target_action=legacy.lost_target_action,
@@ -505,6 +548,7 @@ async def import_legacy_settings(request: LegacyImportRequest):
     settings.update(
         tracking_mode=legacy.tracking_mode,
         detection_interval_ms=legacy.detection_interval_ms,
+        person_model_id=legacy.person_model_id,
         zone=legacy.zone.model_dump(),
         follow_speed=legacy.follow_speed,
         lost_target_action=legacy.lost_target_action,
@@ -530,11 +574,61 @@ async def get_vault_config():
         "onvif_password_saved": bool(settings.onvif_password),
         "tracking_mode": settings.tracking_mode,
         "detection_interval_ms": settings.detection_interval_ms,
+        "person_model_id": settings.person_model_id,
         "zone": settings.zone.model_dump(),
         "follow_speed": settings.follow_speed,
         "lost_target_action": settings.lost_target_action,
         "lost_target_delay_seconds": settings.lost_target_delay_seconds,
         "preset_token": settings.preset_token,
+    }
+
+
+@app.get("/api/models")
+async def list_models():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    model_ids = list(MODEL_CATALOG)
+    installed = await asyncio.gather(
+        *(asyncio.to_thread(model_is_installed, model_id) for model_id in model_ids)
+    )
+    return {
+        "models": [
+            {
+                "id": model_id,
+                "name": MODEL_CATALOG[model_id]["name"],
+                "target": MODEL_CATALOG[model_id]["target"],
+                "description": MODEL_CATALOG[model_id]["description"],
+                "license": MODEL_CATALOG[model_id]["license"],
+                "installed": is_installed,
+            }
+            for model_id, is_installed in zip(model_ids, installed)
+        ]
+    }
+
+
+@app.post("/api/models/{model_id}/download")
+async def download_model(model_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    if model_id not in MODEL_CATALOG:
+        raise HTTPException(status_code=404, detail="Modell ist nicht im geprüften Katalog")
+
+    def download():
+        with model_lock:
+            return load_model_file(model_id)
+
+    try:
+        path = await asyncio.to_thread(download)
+    except (OSError, RuntimeError) as exc:
+        LOGGER.exception("Modell-Download fehlgeschlagen: %s", model_id)
+        raise HTTPException(
+            status_code=502,
+            detail=f"{MODEL_CATALOG[model_id]['name']} konnte nicht geladen werden: {exc}",
+        ) from exc
+    return {
+        "ok": True,
+        "model_id": model_id,
+        "size_bytes": path.stat().st_size,
     }
 
 
@@ -617,19 +711,32 @@ def record_detection(people, duration_ms, cycle_ms, targets):
         state.targets = targets
 
 
-def load_model_file(filename, url, expected_sha256):
+def model_file_path(model_id):
+    return MODEL_DIR / MODEL_CATALOG[model_id]["filename"]
+
+
+def model_is_installed(model_id):
+    path = model_file_path(model_id)
+    if not path.is_file():
+        return False
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest == MODEL_CATALOG[model_id]["sha256"]
+
+
+def load_model_file(model_id):
+    model = MODEL_CATALOG[model_id]
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    model_path = MODEL_DIR / filename
+    model_path = model_file_path(model_id)
     if model_path.exists():
         digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
-        if digest == expected_sha256:
+        if digest == model["sha256"]:
             return model_path
         model_path.unlink()
 
     temporary_path = model_path.with_suffix(model_path.suffix + ".download")
     try:
         request = urllib.request.Request(
-            url,
+            model["url"],
             headers={"User-Agent": "PTZ-RTSP-Autofollow/1.0"},
         )
         with urllib.request.urlopen(request, timeout=60) as response:
@@ -638,8 +745,8 @@ def load_model_file(filename, url, expected_sha256):
                 while chunk := response.read(1024 * 1024):
                     digest.update(chunk)
                     output.write(chunk)
-        if digest.hexdigest() != expected_sha256:
-            raise RuntimeError(f"SHA-256-Prüfung für {filename} fehlgeschlagen")
+        if digest.hexdigest() != model["sha256"]:
+            raise RuntimeError(f"SHA-256-Prüfung für {model['filename']} fehlgeschlagen")
         temporary_path.replace(model_path)
         return model_path
     except Exception:
@@ -647,24 +754,23 @@ def load_model_file(filename, url, expected_sha256):
         raise
 
 
-def ensure_detector_models(mode):
-    global person_net, face_detector
+def ensure_detector_models(mode, selected_person_model_id):
+    global person_net, person_net_id, face_detector
     with model_lock:
-        if mode in ("full_body", "upper_body") and person_net is None:
-            update_state(detection_error="Personenmodell wird geladen …")
-            model_path = load_model_file(
-                "yolo11n.onnx",
-                YOLO_URL,
-                YOLO_SHA256,
-            )
-            person_net = cv2.dnn.readNetFromONNX(str(model_path))
+        if mode in ("full_body", "upper_body") and (
+            person_net is None or person_net_id != selected_person_model_id
+        ):
+            model = MODEL_CATALOG.get(selected_person_model_id)
+            if model is None or model["target"] != "person":
+                raise ValueError(f"Unbekanntes Personenmodell: {selected_person_model_id}")
+            update_state(detection_error=f"{model['name']} wird geladen …")
+            model_path = load_model_file(selected_person_model_id)
+            loaded_net = cv2.dnn.readNetFromONNX(str(model_path))
+            person_net = loaded_net
+            person_net_id = selected_person_model_id
         if mode == "face" and face_detector is None:
             update_state(detection_error="Gesichtsmodell wird geladen …")
-            model_path = load_model_file(
-                "face_detection_yunet_2023mar.onnx",
-                FACE_URL,
-                FACE_SHA256,
-            )
+            model_path = load_model_file(FACE_MODEL_ID)
             face_detector = cv2.FaceDetectorYN.create(
                 str(model_path),
                 "",
@@ -674,6 +780,111 @@ def ensure_detector_models(mode):
                 5000,
             )
         update_state(detection_error="")
+
+
+def generate_mediapipe_anchors():
+    anchors = []
+    for grid_size, anchors_per_cell in ((28, 2), (14, 2), (7, 6)):
+        for row in range(grid_size):
+            y = (row + 0.5) / grid_size
+            for column in range(grid_size):
+                x = (column + 0.5) / grid_size
+                anchors.extend([(x, y)] * anchors_per_cell)
+    return np.asarray(anchors, dtype=np.float32)
+
+
+MEDIAPIPE_ANCHORS = generate_mediapipe_anchors()
+
+
+def decode_mediapipe_outputs(outputs, width, height, ratio, pad_left, pad_top, mode):
+    outputs = [np.asarray(output) for output in outputs]
+    if len(outputs) != 2 or any(output.ndim != 3 for output in outputs):
+        raise RuntimeError("MediaPipe-Modell hat ein unerwartetes Ausgabeformat")
+    box_outputs = [output for output in outputs if output.shape[-1] >= 4]
+    score_outputs = [output for output in outputs if output.shape[-1] == 1]
+    if len(box_outputs) != 1 or len(score_outputs) != 1:
+        raise RuntimeError("MediaPipe-Modell hat ein unerwartetes Ausgabeformat")
+    box_output, score_output = box_outputs[0], score_outputs[0]
+    if (
+        box_output.shape[:2] != (1, len(MEDIAPIPE_ANCHORS))
+        or score_output.shape[:2] != (1, len(MEDIAPIPE_ANCHORS))
+    ):
+        raise RuntimeError("MediaPipe-Modell liefert eine unerwartete Anzahl Anker")
+
+    box_deltas = box_output[0, :, :4]
+    score_logits = np.asarray(score_output, dtype=np.float64)[0, :, 0]
+    scores = 1 / (1 + np.exp(-np.clip(score_logits, -100, 100)))
+    center_deltas = box_deltas[:, :2] / 224
+    size_deltas = box_deltas[:, 2:4] / 224
+    scale = max(width, height)
+    pad_bias_x = int(pad_left / ratio)
+    pad_bias_y = int(pad_top / ratio)
+    top_left = (center_deltas - size_deltas / 2 + MEDIAPIPE_ANCHORS) * scale
+    bottom_right = (center_deltas + size_deltas / 2 + MEDIAPIPE_ANCHORS) * scale
+    top_left[:, 0] -= pad_bias_x
+    top_left[:, 1] -= pad_bias_y
+    bottom_right[:, 0] -= pad_bias_x
+    bottom_right[:, 1] -= pad_bias_y
+
+    boxes = []
+    confidences = []
+    for index, confidence in enumerate(scores):
+        if confidence < 0.5:
+            continue
+        left = max(0, min(width, round(float(top_left[index, 0]))))
+        top = max(0, min(height, round(float(top_left[index, 1]))))
+        right = max(0, min(width, round(float(bottom_right[index, 0]))))
+        bottom = max(0, min(height, round(float(bottom_right[index, 1]))))
+        if right <= left or bottom <= top:
+            continue
+        boxes.append([left, top, right - left, bottom - top])
+        confidences.append(float(confidence))
+
+    indices = cv2.dnn.NMSBoxes(boxes, confidences, 0.5, 0.3)
+    results = []
+    for index in np.asarray(indices).flatten():
+        x, y, box_width, box_height = boxes[int(index)]
+        if mode == "upper_body":
+            y += round(box_height * 0.08)
+            box_height = round(box_height * 0.58)
+        if box_width > 0 and box_height > 0:
+            results.append((x, y, box_width, box_height))
+    return results
+
+
+def detect_mediapipe_targets(frame, mode):
+    height, width = frame.shape[:2]
+    ratio = min(224 / height, 224 / width)
+    resized_height = max(1, int(height * ratio))
+    resized_width = max(1, int(width * ratio))
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
+    normalized = (rgb - 0.5) * 2
+    resized = cv2.resize(normalized, (resized_width, resized_height))
+    pad_height = 224 - resized_height
+    pad_width = 224 - resized_width
+    pad_top = pad_height // 2
+    pad_left = pad_width // 2
+    padded = cv2.copyMakeBorder(
+        resized,
+        pad_top,
+        pad_height - pad_top,
+        pad_left,
+        pad_width - pad_left,
+        cv2.BORDER_CONSTANT,
+        value=(0, 0, 0),
+    )
+    blob = padded.transpose(2, 0, 1)[np.newaxis, ...]
+    person_net.setInput(blob)
+    outputs = person_net.forward(person_net.getUnconnectedOutLayersNames())
+    return decode_mediapipe_outputs(
+        outputs,
+        width,
+        height,
+        ratio,
+        pad_left,
+        pad_top,
+        mode,
+    )
 
 
 def open_capture(url):
@@ -698,8 +909,9 @@ def open_capture(url):
     return new_capture
 
 
-def detect_targets(frame, mode):
-    ensure_detector_models(mode)
+def detect_targets(frame, mode, selected_person_model_id=None):
+    selected_person_model_id = selected_person_model_id or person_model_id
+    ensure_detector_models(mode, selected_person_model_id)
     height, width = frame.shape[:2]
 
     if mode == "face":
@@ -722,6 +934,9 @@ def detect_targets(frame, mode):
             )
             for x, y, w, h in faces[:, :4]
         ]
+
+    if selected_person_model_id == "mediapipe_person":
+        return detect_mediapipe_targets(frame, mode)
 
     input_size = 640
     scale = min(input_size / width, input_size / height)
@@ -882,8 +1097,9 @@ def capture_loop():
         if now >= next_detection_at:
             detection_started_at = time.monotonic()
             mode = tracking_mode
+            selected_person_model_id = person_model_id
             try:
-                boxes = detect_targets(frame, mode)
+                boxes = detect_targets(frame, mode, selected_person_model_id)
             except Exception as exc:
                 LOGGER.exception("Personenerkennung fehlgeschlagen")
                 with detection_lock:
@@ -1121,6 +1337,7 @@ async def get_status():
         "onvif_configured": vault_unlocked and bool(onvif_host),
         "tracking_mode": tracking_mode,
         "detection_interval_ms": detection_interval_ms,
+        "person_model_id": person_model_id,
         "zone": zone,
         "follow_speed": speed,
         "lost_target_action": action,
@@ -1156,6 +1373,7 @@ async def set_config(config: CameraConfig):
         settings["onvif_password"] = config.onvif_password
     settings["tracking_mode"] = config.tracking_mode
     settings["detection_interval_ms"] = config.detection_interval_ms
+    settings["person_model_id"] = config.person_model_id
     apply_vault_settings(persist_vault_settings(settings))
 
     with ptz_cache_lock:

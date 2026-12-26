@@ -205,6 +205,13 @@
       .vault-management summary { cursor: pointer; color: var(--muted); font-size: 12px; }
       .credential-actions { display: flex; gap: 8px; }
       .credential-actions button { flex: 1; }
+      .model-catalog { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; margin-top: 8px; }
+      .model-card { border: 1px solid var(--line); border-radius: 8px; padding: 9px; }
+      .model-card h3 { margin: 0; font-size: 12px; }
+      .model-card p { margin: 5px 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+      .model-card-meta { color: var(--muted); font-size: 10px; }
+      .model-card-actions { display: flex; gap: 6px; margin-top: 7px; }
+      .model-card-actions button { flex: 1; padding: 6px; font-size: 11px; }
       @media (max-width: 900px) {
         main { grid-template-columns: 1fr; }
         #stream-wrap { min-height: 300px; }
@@ -301,6 +308,15 @@
           <label>Erkennungsintervall (ms, 100–5000)
             <input id="detection-interval" type="number" min="100" max="5000" step="100" value="500" />
           </label>
+          <label>Personenmodell
+            <select id="person-model"></select>
+          </label>
+          <p class="hint">Wird für Ganzkörper und Oberkörper genutzt. Gesicht nutzt YuNet. Die Auswahl wird beim Verbinden gespeichert.</p>
+          <label>Geprüften Modellkatalog durchsuchen
+            <input id="model-search" type="search" placeholder="z. B. MediaPipe oder Gesicht" />
+          </label>
+          <div id="model-catalog" class="model-catalog"></div>
+          <div id="model-message" class="control-status" role="status"></div>
           <button class="primary" id="save">Verbinden</button>
           <button class="secondary" id="show-credentials">Gespeicherte Zugangsdaten anzeigen</button>
           <div class="credential-actions">
@@ -385,6 +401,8 @@
       let pendingPresetToken = "";
       let presetsLoaded = false;
       let lastOnvifConfigured = false;
+      let modelCatalog = [];
+      let downloadingModelId = "";
 
       function readLegacySettings() {
         try {
@@ -393,6 +411,22 @@
         } catch (error) {
           throw new Error(`Alte Browser-Einstellungen konnten nicht gelesen werden: ${error.message}`);
         }
+      }
+
+      async function loadModelCatalog() {
+        const response = await fetch("/api/models");
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Modellkatalog konnte nicht geladen werden");
+        modelCatalog = result.models;
+        const select = $("person-model");
+        select.replaceChildren();
+        for (const model of modelCatalog.filter((item) => item.target === "person")) {
+          select.add(new Option(
+            `${model.name} · ${model.installed ? "lokal" : "Download nötig"}`,
+            model.id,
+          ));
+        }
+        renderModelCatalog();
       }
 
       async function loadVaultConfig() {
@@ -404,6 +438,7 @@
         $("username").value = config.onvif_username;
         $("tracking-mode").value = config.tracking_mode;
         $("detection-interval").value = config.detection_interval_ms;
+        $("person-model").value = config.person_model_id;
         $("rtsp").placeholder = config.rtsp_saved
           ? "Gespeichert — leer lassen, um beizubehalten"
           : "rtsp://user:pass@camera/stream";
@@ -416,6 +451,7 @@
         $("lost-action").value = config.lost_target_action;
         $("lost-delay").value = config.lost_target_delay_seconds;
         pendingPresetToken = config.preset_token || "";
+        renderModelCatalog();
         settingsLoaded = true;
         followSettingsLoaded = true;
         drawZone();
@@ -426,6 +462,7 @@
         $("vault-screen").hidden = true;
         document.querySelector("main").hidden = false;
         try {
+          await loadModelCatalog();
           await loadVaultConfig();
           await refreshStatus();
         } catch (error) {
@@ -480,6 +517,87 @@
           throw new Error("Anfrage fehlgeschlagen");
         }
         return data;
+      }
+
+      function renderModelCatalog() {
+        const query = $("model-search").value.trim().toLocaleLowerCase();
+        const catalog = $("model-catalog");
+        catalog.replaceChildren();
+        const visibleModels = modelCatalog.filter((model) =>
+          `${model.name} ${model.target} ${model.description} ${model.license}`
+            .toLocaleLowerCase()
+            .includes(query),
+        );
+        if (!visibleModels.length) {
+          const empty = document.createElement("p");
+          empty.className = "hint";
+          empty.textContent = "Keine passenden Modelle im geprüften Katalog.";
+          catalog.append(empty);
+          return;
+        }
+
+        for (const model of visibleModels) {
+          const card = document.createElement("article");
+          card.className = "model-card";
+          const title = document.createElement("h3");
+          title.textContent = model.name;
+          const description = document.createElement("p");
+          description.textContent = model.description;
+          const metadata = document.createElement("div");
+          metadata.className = "model-card-meta";
+          metadata.textContent =
+            `${model.target === "person" ? "Person" : "Gesicht"} · ${model.license} · ` +
+            `${model.installed ? "heruntergeladen" : "noch nicht lokal"}`;
+          const actions = document.createElement("div");
+          actions.className = "model-card-actions";
+
+          const selected = model.target === "person"
+            ? $("person-model").value === model.id
+            : $("tracking-mode").value === "face";
+          const selectButton = document.createElement("button");
+          selectButton.textContent = selected
+            ? "Ausgewählt"
+            : model.target === "person" ? "Personenmodell wählen" : "Gesichtserkennung wählen";
+          selectButton.disabled = selected;
+          selectButton.addEventListener("click", () => {
+            if (model.target === "person") $("person-model").value = model.id;
+            else $("tracking-mode").value = "face";
+            $("model-message").textContent =
+              "Auswahl wird beim Klick auf „Verbinden“ gespeichert.";
+            renderModelCatalog();
+          });
+          actions.append(selectButton);
+
+          const downloadButton = document.createElement("button");
+          downloadButton.textContent = model.installed
+            ? "Installiert"
+            : downloadingModelId === model.id ? "Lädt …" : "Herunterladen";
+          downloadButton.disabled = model.installed || downloadingModelId === model.id;
+          downloadButton.addEventListener("click", () => downloadModel(model.id));
+          actions.append(downloadButton);
+          card.append(title, description, metadata, actions);
+          catalog.append(card);
+        }
+      }
+
+      async function downloadModel(modelId) {
+        downloadingModelId = modelId;
+        $("model-message").textContent = "Modell wird heruntergeladen und SHA-256-geprüft …";
+        renderModelCatalog();
+        try {
+          const result = await sendJson(`/api/models/${encodeURIComponent(modelId)}/download`, {});
+          const megabytes = (result.size_bytes / 1024 / 1024).toFixed(1);
+          $("model-message").textContent = `Modell geladen (${megabytes} MB) und geprüft.`;
+        } catch (error) {
+          $("model-message").textContent = error.message;
+        } finally {
+          downloadingModelId = "";
+          try {
+            await loadModelCatalog();
+          } catch (error) {
+            $("model-message").textContent = error.message;
+          }
+        }
       }
 
       function fitStage(width, height) {
@@ -611,6 +729,7 @@
             onvif_password: $("password").value,
             tracking_mode: $("tracking-mode").value,
             detection_interval_ms: Number($("detection-interval").value),
+            person_model_id: $("person-model").value,
           });
           $("rtsp").value = "";
           $("password").value = "";
@@ -824,6 +943,9 @@
         $("follow-speed").title = `${$("follow-speed").value}`;
         $("speed-label").textContent = `${Math.round(Number($("follow-speed").value) * 100)}%`;
       });
+      $("model-search").addEventListener("input", renderModelCatalog);
+      $("person-model").addEventListener("change", renderModelCatalog);
+      $("tracking-mode").addEventListener("change", renderModelCatalog);
       ["follow-speed", "lost-action", "lost-delay", "preset-select"]
         .forEach((id) => $(id).addEventListener("change", saveFollowSettings));
 

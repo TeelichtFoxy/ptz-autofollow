@@ -98,6 +98,7 @@ class VaultTests(unittest.TestCase):
             "onvif_password",
             "tracking_mode",
             "detection_interval_ms",
+            "person_model_id",
             "follow_zone",
             "follow_speed",
             "lost_target_action",
