@@ -15,14 +15,16 @@ Installer herunterladen, installieren beziehungsweise starten und
 **PTZ RTSP Autofollow** öffnen. Ein kleines Startfenster startet den lokalen
 Webserver und öffnet anschließend den Browser. Beim Schließen des Startfensters
 wird die App beendet. Der Server lauscht nur auf dem lokalen Rechner.
+Zu jedem Release gehört `SHA256SUMS` zur Integritätsprüfung der Downloads.
 
 Die Installer enthalten Python und die benötigten Bibliotheken. Erkennungsmodelle
 werden erst bei ihrer Auswahl heruntergeladen. Tresor und Modelle bleiben im
 Benutzerprofil und werden durch eine Deinstallation nicht automatisch gelöscht.
 
-Die macOS-Builds sind derzeit nicht signiert oder notariell beglaubigt. macOS
-kann deshalb beim ersten Öffnen eine Sicherheitswarnung zeigen. Für Linux kann
-die AppImage-Datei ausführbar gemacht und direkt gestartet werden; einige
+Die Installer sind derzeit nicht code-signiert. Windows SmartScreen oder macOS
+Gatekeeper können deshalb beim ersten Öffnen eine Warnung zeigen. Lade Installer
+nur aus diesem offiziellen Repository herunter. Für Linux kann die
+AppImage-Datei ausführbar gemacht und direkt gestartet werden; einige
 Distributionen benötigen dafür das FUSE-2-Kompatibilitätspaket.
 
 Eine GitHub-Actions-Testmatrix prüft Windows, Linux und macOS mit Python 3.11

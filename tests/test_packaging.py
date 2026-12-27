@@ -25,6 +25,7 @@ class PackagingResourceTests(unittest.TestCase):
                 Path("/bundle/_internal/static/index.html"),
             )
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS path semantics")
     def test_macos_assets_resolve_from_app_resources_directory(self):
         with (
             patch.object(sys, "frozen", True, create=True),
