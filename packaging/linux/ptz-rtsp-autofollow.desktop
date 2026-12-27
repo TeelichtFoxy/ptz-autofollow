@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PTZ RTSP Autofollow
+Comment=Lokale PTZ- und vMix-Automatisierung
+Exec=AppRun
+Icon=ptz-rtsp-autofollow
+Categories=AudioVideo;Video;Utility;
+Terminal=false

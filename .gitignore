@@ -9,3 +9,7 @@ __pycache__/
 *.log
 vault.json
 vault.json.tmp
+/build/
+/dist/
+/AppDir/
+/appimagetool

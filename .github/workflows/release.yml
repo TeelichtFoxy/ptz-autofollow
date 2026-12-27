@@ -1,0 +1,97 @@
+name: Build and publish installers
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: macos-15-intel
+            platform: macos-intel
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Build application
+        run: python -m PyInstaller --clean --noconfirm ptz_autofollow.spec
+      - name: Create Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          Push-Location packaging
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" windows.iss
+          Pop-Location
+      - name: Create macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/dmg-stage
+          cp -R "dist/PTZ RTSP Autofollow.app" dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create \
+            -volname "PTZ RTSP Autofollow" \
+            -srcfolder dist/dmg-stage \
+            -ov -format UDZO \
+            "dist/PTZ-RTSP-Autofollow-${{ matrix.platform }}-${VERSION}.dmg"
+      - name: Create Linux AppImage
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp -a "dist/PTZ RTSP Autofollow/." AppDir/usr/bin/
+          cp packaging/linux/AppRun AppDir/AppRun
+          cp packaging/linux/ptz-rtsp-autofollow.desktop AppDir/
+          cp packaging/linux/ptz-rtsp-autofollow.svg AppDir/
+          chmod +x AppDir/AppRun
+          curl --fail --location --retry 3 \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage \
+            --output appimagetool
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run \
+            AppDir "dist/PTZ-RTSP-Autofollow-Linux-x86_64-${GITHUB_REF_NAME}.AppImage"
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.AppImage
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PTZ RTSP Autofollow ${{ github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

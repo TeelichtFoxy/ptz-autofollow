@@ -4,11 +4,34 @@ Lokale Web-App zur RTSP-Vorschau, lokalen Personen-Erkennung und ONVIF-PTZ-Steue
 
 ## Plattformen
 
-Die App ist für Windows, Linux und macOS vorgesehen. Benötigt wird Python 3.11
-oder neuer. Eine GitHub-Actions-Testmatrix ist für alle drei Betriebssysteme
-und Python 3.11 bis 3.14 eingerichtet.
+Die App läuft unter Windows, macOS und Linux. Vorgefertigte Installer gibt es
+auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest):
 
-## Start
+- Windows 10/11 (64 Bit): Setup-`.exe`
+- macOS (Intel und Apple Silicon): jeweils eine `.dmg`
+- Linux (x86_64): `.AppImage`
+
+Installer herunterladen, installieren beziehungsweise starten und
+**PTZ RTSP Autofollow** öffnen. Ein kleines Startfenster startet den lokalen
+Webserver und öffnet anschließend den Browser. Beim Schließen des Startfensters
+wird die App beendet. Der Server lauscht nur auf dem lokalen Rechner.
+
+Die Installer enthalten Python und die benötigten Bibliotheken. Erkennungsmodelle
+werden erst bei ihrer Auswahl heruntergeladen. Tresor und Modelle bleiben im
+Benutzerprofil und werden durch eine Deinstallation nicht automatisch gelöscht.
+
+Die macOS-Builds sind derzeit nicht signiert oder notariell beglaubigt. macOS
+kann deshalb beim ersten Öffnen eine Sicherheitswarnung zeigen. Für Linux kann
+die AppImage-Datei ausführbar gemacht und direkt gestartet werden; einige
+Distributionen benötigen dafür das FUSE-2-Kompatibilitätspaket.
+
+Eine GitHub-Actions-Testmatrix prüft Windows, Linux und macOS mit Python 3.11
+bis 3.14. Release-Installer werden beim Erstellen eines Versions-Tags gebaut.
+
+## Start aus dem Quellcode
+
+Für die manuelle Installation werden Python 3.11 oder neuer und die
+Entwicklungsabhängigkeiten benötigt:
 
 ```bash
 # macOS / Linux
@@ -152,3 +175,6 @@ Unter Windows PowerShell:
 ```powershell
 .venv\Scripts\python -m unittest discover -s tests
 ```
+
+Für lokale Installer-Builds zusätzlich `requirements-build.txt` installieren
+und `python -m PyInstaller --clean --noconfirm ptz_autofollow.spec` ausführen.

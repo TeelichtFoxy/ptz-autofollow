@@ -97,6 +97,19 @@ MODEL_CATALOG = {
 }
 
 
+def resource_path(relative_path: str) -> Path:
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).parent / relative_path
+    if sys.platform == "darwin":
+        resource_root = Path(sys.executable).resolve().parent.parent / "Resources"
+    else:
+        bundle_root = getattr(sys, "_MEIPASS", None)
+        if bundle_root is None:
+            raise RuntimeError("PyInstaller bundle path is unavailable")
+        resource_root = Path(bundle_root)
+    return resource_root / relative_path
+
+
 class CameraConfig(BaseModel):
     rtsp_url: str = ""
     onvif_host: str = ""
@@ -2884,7 +2897,7 @@ async def shutdown():
 
 @app.get("/", include_in_schema=False)
 async def index():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
+    return FileResponse(resource_path("static/index.html"))
 
 
 @app.get("/api/status")
