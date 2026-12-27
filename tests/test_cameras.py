@@ -1,0 +1,222 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+import app
+
+
+class CameraProfileTests(unittest.TestCase):
+    def test_legacy_camera_settings_migrate_to_an_encrypted_profile_shape(self):
+        settings = app.VaultSettings(
+            rtsp_url="rtsp://operator:secret@camera/stream",
+            onvif_host="camera.local",
+            onvif_password="private",
+            tracking_mode="upper_body",
+        )
+
+        self.assertEqual(len(settings.cameras), 1)
+        self.assertEqual(settings.cameras[0].name, "Kamera 1")
+        self.assertEqual(settings.cameras[0].rtsp_url, settings.rtsp_url)
+        self.assertEqual(settings.cameras[0].onvif_password, settings.onvif_password)
+        self.assertEqual(settings.cameras[0].tracking_mode, "upper_body")
+
+    def test_camera_limit_is_enforced_by_vault_validation(self):
+        profiles = [
+            app.CameraProfile(id=f"camera-{index}", name=f"Kamera {index}")
+            for index in range(app.MAX_CAMERAS + 1)
+        ]
+
+        with self.assertRaises(ValidationError):
+            app.VaultSettings(cameras=profiles)
+
+    def test_vmix_input_mappings_are_unique_across_camera_roles(self):
+        first = app.CameraProfile(
+            id="first",
+            name="Kanzel",
+            vmix_fullscreen_input="full-camera",
+        )
+        second = app.CameraProfile(
+            id="second",
+            name="Totale",
+            vmix_presentation_input="full-camera",
+        )
+        with self.assertRaises(HTTPException):
+            app.ensure_unique_vmix_inputs([first, second])
+
+    def test_detection_interval_allows_20ms_and_rejects_smaller_values(self):
+        config = app.CameraProfileInput(name="Kanzel", detection_interval_ms=20)
+        self.assertEqual(config.detection_interval_ms, 20)
+        with self.assertRaises(ValidationError):
+            app.CameraProfileInput(name="Kanzel", detection_interval_ms=19)
+
+    def test_camera_runtime_state_is_independent_and_does_not_expose_secrets(self):
+        first = app.CameraRuntime(
+            app.CameraProfile(
+                id="first",
+                name="Kanzel",
+                rtsp_url="rtsp://operator:secret@camera/stream",
+                onvif_password="private",
+            )
+        )
+        second = app.CameraRuntime(
+            app.CameraProfile(id="second", name="Totale")
+        )
+
+        first_targets = first.assign_target_ids([(10, 10, 20, 20)])
+        second_targets = second.assign_target_ids([(50, 50, 30, 30)])
+        first.selected_target_id = first_targets[0]["id"]
+        first.update_state(follow_enabled=True)
+
+        self.assertEqual(first_targets[0]["id"], second_targets[0]["id"])
+        self.assertEqual(first.selected_target_id, 1)
+        self.assertIsNone(second.selected_target_id)
+        self.assertTrue(first.state.follow_enabled)
+        self.assertFalse(second.state.follow_enabled)
+        status = first.snapshot()
+        self.assertNotIn("rtsp_url", status)
+        self.assertNotIn("onvif_password", status)
+
+    def test_follow_settings_keep_tracking_active_but_connection_changes_stop_it(self):
+        runtime = app.CameraRuntime(
+            app.CameraProfile(id="camera", name="Kanzel", rtsp_url="rtsp://camera/stream")
+        )
+        runtime.state.follow_enabled = True
+        runtime.state.follow_state = "Folgt Ziel"
+
+        runtime.update_profile(runtime.get_profile().model_copy(update={"follow_speed": 0.4}))
+
+        self.assertTrue(runtime.state.follow_enabled)
+        self.assertEqual(runtime.state.follow_state, "Folgt Ziel")
+
+        runtime.update_profile(runtime.get_profile().model_copy(update={"tracking_mode": "face"}))
+
+        self.assertFalse(runtime.state.follow_enabled)
+        self.assertEqual(runtime.state.follow_state, "Einstellungen geändert")
+
+    def test_camera_api_keeps_credentials_private_and_preserves_blank_passwords(self):
+        names = (
+            "rtsp_url",
+            "onvif_host",
+            "onvif_port",
+            "onvif_username",
+            "onvif_password",
+            "tracking_mode",
+            "detection_interval_ms",
+            "person_model_id",
+            "follow_zone",
+            "follow_speed",
+            "lost_target_action",
+            "lost_target_delay_seconds",
+            "fallback_preset_token",
+            "selected_target_id",
+            "vault_key",
+            "vault_salt",
+            "vault_data",
+            "vault_unlocked",
+            "VAULT_PATH",
+        )
+        previous = {name: getattr(app, name) for name in names}
+        previous_state = vars(app.state).copy()
+        with tempfile.TemporaryDirectory() as directory:
+            app.VAULT_PATH = Path(directory) / "vault.json"
+            salt = b"camera-api-test!"
+            key = app.derive_vault_key("test-password", salt)
+            app.vault_key = key
+            app.vault_salt = salt
+            app.vault_unlocked = True
+            app.persist_vault_settings(app.VaultSettings().model_dump())
+            try:
+                async def exercise_routes():
+                    with patch("app.sync_camera_runtimes"):
+                        await app.update_director_settings(
+                            app.DirectorSettings(
+                                vmix_host="vmix.local",
+                                switch_dwell_ms=50,
+                            )
+                        )
+                        saved_director = app.VaultSettings.model_validate(
+                            app.vault_data
+                        ).director
+                        self.assertEqual(saved_director.vmix_host, "vmix.local")
+                        self.assertEqual(saved_director.switch_dwell_ms, 50)
+
+                        created = await app.create_camera(
+                            app.CameraProfileInput(
+                                name="Kanzel",
+                                rtsp_url="rtsp://operator:secret@camera/stream",
+                                onvif_host="camera.local",
+                                onvif_username="operator",
+                                onvif_password="private-onvif",
+                                vmix_fullscreen_input="input-full",
+                                vmix_presentation_input="input-presentation",
+                            )
+                        )
+                        camera_id = created["id"]
+                        stored = app.VAULT_PATH.read_text(encoding="utf-8")
+                        self.assertNotIn("secret@camera", stored)
+                        self.assertNotIn("private-onvif", stored)
+                        listed = await app.list_cameras()
+                        self.assertEqual(len(listed["cameras"]), 1)
+                        self.assertNotIn(
+                            "rtsp_url",
+                            listed["cameras"][0],
+                        )
+                        self.assertNotIn(
+                            "onvif_password",
+                            listed["cameras"][0],
+                        )
+                        self.assertEqual(
+                            listed["cameras"][0]["vmix_fullscreen_input"],
+                            "input-full",
+                        )
+                        revealed = await app.reveal_camera_credentials(
+                            camera_id,
+                            app.VaultPasswordCheck(master_password="test-password"),
+                        )
+                        self.assertEqual(
+                            json.loads(revealed.body),
+                            {
+                                "rtsp_url": "rtsp://operator:secret@camera/stream",
+                                "onvif_password": "private-onvif",
+                            },
+                        )
+                        await app.update_camera(
+                            camera_id,
+                            app.CameraProfileInput(
+                                name="Kanzel links",
+                                onvif_host="camera.local",
+                                vmix_fullscreen_input="input-full",
+                                vmix_presentation_input="input-presentation",
+                            ),
+                        )
+                        profile = app.get_camera_profile(camera_id)
+                        self.assertEqual(
+                            profile.rtsp_url,
+                            "rtsp://operator:secret@camera/stream",
+                        )
+                        self.assertEqual(profile.onvif_password, "private-onvif")
+                        await app.delete_camera_credential(
+                            camera_id,
+                            app.CredentialRemoval(kind="rtsp"),
+                        )
+                        self.assertEqual(app.get_camera_profile(camera_id).rtsp_url, "")
+                        await app.delete_camera(camera_id)
+                        self.assertEqual(app.camera_profiles(), [])
+                        with self.assertRaises(HTTPException):
+                            app.get_camera_profile(camera_id)
+
+                asyncio.run(exercise_routes())
+            finally:
+                for name, value in previous.items():
+                    setattr(app, name, value)
+                app.update_state(**previous_state)
+
+
+if __name__ == "__main__":
+    unittest.main()

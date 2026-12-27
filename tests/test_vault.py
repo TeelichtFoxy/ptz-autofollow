@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import app
 from fastapi import HTTPException
@@ -160,7 +161,8 @@ class VaultTests(unittest.TestCase):
                 self.assertFalse(app.VAULT_PATH.exists())
                 self.assertFalse(app.vault_unlocked)
 
-            asyncio.run(exercise_routes())
+            with patch("app.sync_camera_runtimes"):
+                asyncio.run(exercise_routes())
         finally:
             for name, value in previous.items():
                 setattr(app, name, value)

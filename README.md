@@ -38,7 +38,7 @@ python app.py
 Danach: http://localhost:8765
 
 RTSP/ONVIF, Erkennungsziel (Ganzkörper, Oberkörper oder Gesicht) und
-Erkennungsintervall (100 bis 5000 ms) lassen sich in der Web-Oberfläche
+Erkennungsintervall (20 bis 5000 ms) lassen sich in der Web-Oberfläche
 konfigurieren. Die Erkennungsmodelle werden bei erster Verwendung mit
 SHA-256-Prüfung heruntergeladen und in einem plattformgerechten lokalen Cache
 gespeichert. Für Personen sind YOLO11n und MediaPipe Person auswählbar;
@@ -46,6 +46,39 @@ Gesichter verwenden YuNet. Der durchsuchbare
 Modellkatalog enthält nur geprüfte, kompatible Einträge und lädt keine
 beliebigen Dateien aus dem Internet. Bilder und RTSP-Daten werden nicht an
 einen Erkennungsdienst übertragen.
+
+Bis zu acht Kameras lassen sich als getrennte Profile im verschlüsselten
+Tresor speichern. Das Raster zeigt alle konfigurierten Livebilder gleichzeitig;
+Erkennung, Follow-Zone, ONVIF/PTZ und Presets werden pro Kamera verwaltet.
+Die Modellerkennung wird zwischen Kameras geteilt und nacheinander ausgeführt.
+Bei vielen oder hochauflösenden Streams kann deshalb der tatsächlich gemessene
+Erkennungsabstand größer als das eingestellte Intervall sein.
+Das Intervall ist die Mindestpause zwischen Inferenzläufen, keine Garantie für
+eine Ende-zu-Ende-Latenz von 20 ms; Modelllaufzeit, Kamerabildrate und
+RTSP-Pufferung begrenzen die erreichbare Reaktionszeit.
+
+## vMix Auto-Director
+
+Optional kann der globale Auto-Director vMix über dessen Web-API steuern. Für
+jede Kamera lassen sich ein Full-Screen- und ein Presentation-PGM-Input
+zuordnen. Der Director schneidet nur, wenn der aktuelle PGM-Input zu einer
+zugeordneten Szene gehört, und behält deren Szenentyp beim Wechsel bei. Andere
+PGM-Inputs, etwa Liedtexte oder Videos, werden nicht automatisch übernommen.
+Der Director ist standardmäßig ausgeschaltet und lässt sich global aktivieren.
+
+Die Umschaltverzögerung ist von 50 bis 5000 ms einstellbar. YuNet schätzt
+zusätzlich zur Bildkomposition die horizontale Kopfausrichtung; echte
+Augen-Blickrichtung wird nicht erkannt. Dafür wird kein zweiter RTSP-Stream
+geöffnet, aber die zusätzliche Gesichtserkennung benötigt Rechenzeit. Bei
+aktivem Auto-Director werden die Kopfdaten etwa alle 250 ms pro Kamera
+aktualisiert; die tatsächliche Schnittreaktion kann wegen Inferenz- und
+Kamerabildrate länger sein.
+
+In vMix muss die Web-API aktiviert sein (standardmäßig Port 8088). Die App kann
+auf demselben Rechner oder über Host/IP im lokalen Netz darauf zugreifen. Da die
+vMix-API Umschaltbefehle erlaubt, sollte sie nur in einem vertrauenswürdigen,
+abgeschotteten Netz erreichbar sein. Siehe die
+[vMix Developer API](https://www.vmix.com/help24/DeveloperAPI.html).
 
 Beim ersten Öffnen wird ein Tresor mit Master-Passwort eingerichtet. Kamera-
 Zugangsdaten und App-Einstellungen werden mit Fernet (AES-128-CBC/HMAC) und

@@ -70,15 +70,55 @@
       }
       .dot.live { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
       #stream-wrap {
-        min-height: 520px;
-        display: grid;
-        place-items: center;
+        min-height: 420px;
+        padding: 12px;
         background: #05080d;
       }
-      #stream-stage { position: relative; max-width: 100%; }
-      #stream { display: block; width: 100%; height: 100%; }
-      #overlay { position: absolute; inset: 0; }
-      #zone-box {
+      .camera-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+        align-items: start;
+        gap: 12px;
+      }
+      .camera-tile {
+        min-width: 0;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #0b111b;
+      }
+      .camera-tile.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+      .camera-tile-head, .camera-tile-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+      }
+      .camera-tile-head { border-bottom: 1px solid var(--line); }
+      .camera-tile-foot { border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+      .camera-select {
+        overflow: hidden;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--text);
+        font-weight: 600;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .camera-preview {
+        position: relative;
+        aspect-ratio: 16 / 9;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+        background: #05080d;
+      }
+      .camera-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+      .camera-preview-empty { position: absolute; color: var(--muted); font-size: 12px; }
+      .camera-overlay { position: absolute; inset: 0; z-index: 2; }
+      .camera-zone {
         position: absolute;
         border: 2px solid #ff3b48;
         box-shadow: 0 0 0 1px #1119, inset 0 0 24px #ff3b4818;
@@ -108,7 +148,7 @@
       }
       .zone-edge.top { top: -7px; }
       .zone-edge.bottom { bottom: -7px; }
-      #targets { position: absolute; inset: 0; pointer-events: none; }
+      .camera-targets { position: absolute; inset: 0; pointer-events: none; }
       .target-box {
         position: absolute;
         padding: 0;
@@ -120,6 +160,9 @@
         pointer-events: auto;
       }
       .target-box.selected { border-color: #ffe15a; }
+      .camera-status { display: flex; gap: 8px; overflow: hidden; }
+      .camera-status span { white-space: nowrap; }
+      .camera-status .live { color: var(--accent); }
       .follow-actions, .preset-actions { display: flex; gap: 8px; margin-top: 10px; }
       .follow-actions button, .preset-actions button { min-height: 38px; flex: 1; padding: 8px; }
       .follow-actions button.primary { width: auto; margin-top: 0; }
@@ -151,6 +194,7 @@
         color: var(--text);
         outline: none;
       }
+      .inline-toggle { width: auto; margin: 0 8px 0 0; vertical-align: middle; }
       input:focus, select:focus { border-color: var(--accent); }
       input[type="range"] { padding: 0; accent-color: var(--accent); }
       button.secondary { width: 100%; margin-top: 8px; padding: 8px; }
@@ -264,25 +308,18 @@
           </div>
         </div>
         <div id="stream-wrap">
-          <div id="empty" class="empty">RTSP-URL konfigurieren<br />und speichern</div>
-          <div id="stream-stage" hidden>
-            <img id="stream" alt="Live-Stream" />
-            <div id="overlay">
-              <div id="zone-box">
-                <div class="zone-edge left" data-edge="left" title="Linke Begrenzung verschieben"></div>
-                <div class="zone-edge right" data-edge="right" title="Rechte Begrenzung verschieben"></div>
-                <div class="zone-edge top" data-edge="top" title="Obere Begrenzung verschieben"></div>
-                <div class="zone-edge bottom" data-edge="bottom" title="Untere Begrenzung verschieben"></div>
-              </div>
-              <div id="targets"></div>
-            </div>
-          </div>
+        <div id="empty" class="empty">Füge Kameras hinzu, um ihre Livebilder hier im Raster zu sehen.</div>
+        <div id="camera-grid" class="camera-grid"></div>
         </div>
       </section>
 
       <aside>
         <section class="panel section">
           <h2>Kamera</h2>
+          <p class="hint">Bis zu 8 Live-Kameras. Jede speichert eigene Zugangsdaten, Erkennung, Follow-Zone und Presets.</p>
+          <label>Kameraname
+            <input id="camera-name" maxlength="64" placeholder="z. B. Kanzel" />
+          </label>
           <label>RTSP-URL
             <input id="rtsp" placeholder="Leer lassen, um gespeicherte URL beizubehalten" />
           </label>
@@ -305,19 +342,32 @@
               <option value="face">Gesicht</option>
             </select>
           </label>
-          <label>Erkennungsintervall (ms, 100–5000)
-            <input id="detection-interval" type="number" min="100" max="5000" step="100" value="500" />
+          <label>Erkennungsintervall (ms, 20–5000)
+            <input id="detection-interval" type="number" min="20" max="5000" step="10" value="500" />
           </label>
+          <p class="hint">20 ms ist die Mindestpause zwischen Erkennungen, nicht die gesamte Stream-Latenz. Modell, Bildrate und Kamerazahl begrenzen den tatsächlich gemessenen Abstand.</p>
           <label>Personenmodell
             <select id="person-model"></select>
           </label>
           <p class="hint">Wird für Ganzkörper und Oberkörper genutzt. Gesicht nutzt YuNet. Die Auswahl wird beim Verbinden gespeichert.</p>
+          <label>vMix Full-Screen-PGM-Input
+            <select id="vmix-fullscreen-input">
+              <option value="">Nicht zugeordnet</option>
+            </select>
+          </label>
+          <label>vMix Presentation-PGM-Input
+            <select id="vmix-presentation-input">
+              <option value="">Nicht zugeordnet</option>
+            </select>
+          </label>
           <label>Geprüften Modellkatalog durchsuchen
             <input id="model-search" type="search" placeholder="z. B. MediaPipe oder Gesicht" />
           </label>
           <div id="model-catalog" class="model-catalog"></div>
           <div id="model-message" class="control-status" role="status"></div>
-          <button class="primary" id="save">Verbinden</button>
+          <button class="secondary" id="new-camera">Neue Kamera</button>
+          <button class="primary" id="save">Kamera hinzufügen</button>
+          <button class="secondary danger" id="delete-camera" hidden>Kamera löschen</button>
           <button class="secondary" id="show-credentials">Gespeicherte Zugangsdaten anzeigen</button>
           <div class="credential-actions">
             <button class="secondary danger" id="delete-rtsp">RTSP löschen</button>
@@ -370,6 +420,23 @@
           <p class="hint">Rotes Rechteck: Zielrahmen sollen vollständig darin bleiben. Ist die Person zu groß, zoomt die Kamera vorsichtig heraus.</p>
         </section>
         <section class="panel section">
+          <h2>vMix Auto-Director</h2>
+          <p class="hint">Ein globaler Schalter für alle Kameras. Es wird nur geschnitten, wenn der aktuelle PGM-Input einer Kamera zugeordnet ist. Die YuNet-Kopfausrichtung ergänzt Bildgröße, Position und Erkennungsstabilität; sie ist keine Augen-Blickverfolgung.</p>
+          <label>vMix-Host oder IP
+            <input id="vmix-host" value="127.0.0.1" placeholder="127.0.0.1 oder vmix.local" />
+          </label>
+          <label>vMix Web-API-Port
+            <input id="vmix-port" type="number" min="1" max="65535" value="8088" />
+          </label>
+          <label>Wie lange die bessere Perspektive anhalten muss (ms, 50–5000)
+            <input id="director-dwell" type="number" min="50" max="5000" step="50" value="500" />
+          </label>
+          <label><input id="director-enabled" class="inline-toggle" type="checkbox" />Auto-Director aktiv</label>
+          <div id="director-status" class="control-status" role="status">Auto-Director aus</div>
+          <button id="load-vmix-inputs">vMix verbinden und Inputs laden</button>
+          <button id="save-director-settings" class="primary">Director-Einstellungen speichern</button>
+        </section>
+        <section class="panel section">
           <h2>Tresor</h2>
           <button class="secondary" id="lock-vault">Tresor sperren</button>
           <details class="vault-management">
@@ -398,11 +465,23 @@
       let followSettingsLoaded = false;
       let zone = { left: 0.3, top: 0.15, right: 0.7, bottom: 0.85 };
       let draggingEdge = null;
+      let draggingCameraId = null;
       let pendingPresetToken = "";
-      let presetsLoaded = false;
-      let lastOnvifConfigured = false;
+      let presetsLoadedFor = "";
       let modelCatalog = [];
       let downloadingModelId = "";
+      let cameraProfiles = [];
+      let selectedCameraId = "";
+      let cameraTileElements = new Map();
+      let vmixInputs = [];
+      let directorSettings = {
+        enabled: false,
+        vmix_host: "127.0.0.1",
+        vmix_port: 8088,
+        switch_dwell_ms: 500,
+      };
+      let directorStatus = {};
+      let maxCameras = 8;
 
       function readLegacySettings() {
         try {
@@ -429,33 +508,116 @@
         renderModelCatalog();
       }
 
-      async function loadVaultConfig() {
-        const response = await fetch("/api/vault/config");
-        const config = await response.json();
-        if (!response.ok) throw new Error(config.detail || "Tresor-Einstellungen konnten nicht geladen werden");
-        $("host").value = config.onvif_host;
-        $("port").value = config.onvif_port;
-        $("username").value = config.onvif_username;
-        $("tracking-mode").value = config.tracking_mode;
-        $("detection-interval").value = config.detection_interval_ms;
-        $("person-model").value = config.person_model_id;
-        $("rtsp").placeholder = config.rtsp_saved
-          ? "Gespeichert — leer lassen, um beizubehalten"
-          : "rtsp://user:pass@camera/stream";
-        $("password").placeholder = config.onvif_password_saved
-          ? "Gespeichert — leer lassen, um beizubehalten"
-          : "ONVIF-Passwort";
-        zone = config.zone;
-        $("follow-speed").value = config.follow_speed;
-        $("speed-label").textContent = `${Math.round(config.follow_speed * 100)}%`;
-        $("lost-action").value = config.lost_target_action;
-        $("lost-delay").value = config.lost_target_delay_seconds;
-        pendingPresetToken = config.preset_token || "";
-        renderModelCatalog();
+      function cameraFor(id) {
+        return cameraProfiles.find((camera) => camera.id === id) || null;
+      }
+
+      function renderVmixInputSelect(elementId, value) {
+        const select = $(elementId);
+        const options = [new Option("Nicht zugeordnet", "")];
+        for (const input of vmixInputs) {
+          options.push(new Option(`${input.number} · ${input.title}`, input.key));
+        }
+        if (value && !vmixInputs.some((input) => input.key === value)) {
+          options.push(new Option(`Gespeicherte ID nicht geladen · ${value}`, value));
+        }
+        select.replaceChildren(...options);
+        select.value = value || "";
+      }
+
+      function renderVmixInputSelects(camera = null) {
+        renderVmixInputSelect("vmix-fullscreen-input", camera?.vmix_fullscreen_input || "");
+        renderVmixInputSelect("vmix-presentation-input", camera?.vmix_presentation_input || "");
+      }
+
+      function resetCameraForm() {
+        $("camera-name").value = "";
+        $("rtsp").value = "";
+        $("rtsp").placeholder = "rtsp://user:pass@camera/stream";
+        $("host").value = "";
+        $("port").value = 80;
+        $("username").value = "";
+        $("password").value = "";
+        $("password").placeholder = "ONVIF-Passwort";
+        $("tracking-mode").value = "full_body";
+        $("detection-interval").value = 500;
+        $("person-model").value = "yolo11n";
+        renderVmixInputSelects();
+        zone = { left: 0.3, top: 0.15, right: 0.7, bottom: 0.85 };
+        $("follow-speed").value = 0.15;
+        $("speed-label").textContent = "15%";
+        $("lost-action").value = "preset";
+        $("lost-delay").value = 3;
+        $("preset-select").replaceChildren(new Option("Kein Preset", ""));
+        pendingPresetToken = "";
+        $("save").textContent = "Kamera hinzufügen";
+        $("delete-camera").hidden = true;
+        $("show-credentials").disabled = true;
+        $("delete-rtsp").disabled = true;
+        $("delete-onvif").disabled = true;
         settingsLoaded = true;
         followSettingsLoaded = true;
+        renderModelCatalog();
         drawZone();
-        if (config.onvif_host) await loadPresets();
+      }
+
+      async function selectCamera(cameraId) {
+        selectedCameraId = cameraId || "";
+        const camera = cameraFor(selectedCameraId);
+        if (!camera) {
+          selectedCameraId = "";
+          resetCameraForm();
+          renderCameraGrid();
+          updateSelectedStatus(null);
+          return;
+        }
+        $("camera-name").value = camera.name;
+        $("rtsp").value = "";
+        $("rtsp").placeholder = camera.rtsp_saved
+          ? "Gespeichert — leer lassen, um beizubehalten"
+          : "rtsp://user:pass@camera/stream";
+        $("host").value = camera.onvif_host;
+        $("port").value = camera.onvif_port;
+        $("username").value = camera.onvif_username;
+        $("password").value = "";
+        $("password").placeholder = camera.onvif_password_saved
+          ? "Gespeichert — leer lassen, um beizubehalten"
+          : "ONVIF-Passwort";
+        $("tracking-mode").value = camera.tracking_mode;
+        $("detection-interval").value = camera.detection_interval_ms;
+        $("person-model").value = camera.person_model_id;
+        renderVmixInputSelects(camera);
+        zone = { ...camera.zone };
+        $("follow-speed").value = camera.follow_speed;
+        $("speed-label").textContent = `${Math.round(camera.follow_speed * 100)}%`;
+        $("lost-action").value = camera.lost_target_action;
+        $("lost-delay").value = camera.lost_target_delay_seconds;
+        pendingPresetToken = camera.fallback_preset_token || "";
+        $("save").textContent = "Änderungen speichern";
+        $("delete-camera").hidden = false;
+        $("show-credentials").disabled = false;
+        $("delete-rtsp").disabled = !camera.rtsp_saved;
+        $("delete-onvif").disabled = !camera.onvif_password_saved;
+        settingsLoaded = true;
+        followSettingsLoaded = true;
+        presetsLoadedFor = "";
+        renderModelCatalog();
+        drawZone();
+        renderCameraGrid();
+        updateSelectedStatus(camera);
+        if (camera.onvif_configured) await loadPresets();
+        else $("preset-select").replaceChildren(new Option("Kein Preset", ""));
+      }
+
+      async function loadVaultConfig(preferredCameraId = selectedCameraId) {
+        const response = await fetch("/api/cameras");
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Kameraliste konnte nicht geladen werden");
+        cameraProfiles = result.cameras;
+        maxCameras = result.max_cameras;
+        const current = cameraFor(preferredCameraId);
+        await selectCamera(current ? preferredCameraId : cameraProfiles[0]?.id || "");
+        renderCameraGrid();
       }
 
       async function showApp() {
@@ -464,6 +626,7 @@
         try {
           await loadModelCatalog();
           await loadVaultConfig();
+          await loadDirectorConfig();
           await refreshStatus();
         } catch (error) {
           $("message").textContent = error.message;
@@ -486,9 +649,9 @@
         }
       }
 
-      async function sendJson(url, body) {
+      async function sendJson(url, body, method = "POST") {
         const response = await fetch(url, {
-          method: "POST",
+          method,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
@@ -517,6 +680,105 @@
           throw new Error("Anfrage fehlgeschlagen");
         }
         return data;
+      }
+
+      function renderDirectorStatus() {
+        const status = directorStatus;
+        if (!status.enabled) {
+          $("director-status").textContent = "Auto-Director aus";
+          return;
+        }
+        const mode = status.active_mode === "presentation"
+          ? "Presentation"
+          : status.active_mode === "fullscreen"
+            ? "Full-Screen"
+            : "";
+        const active = status.active_camera_name
+          ? `PGM: ${status.active_camera_name} ${mode}`
+          : status.active_input_title
+            ? `PGM: ${status.active_input_title}`
+            : "";
+        const candidate = status.candidate_camera_name
+          ? ` · Besserer Blick: ${status.candidate_camera_name}` +
+            `${status.candidate_score == null ? "" : ` (${Math.round(status.candidate_score * 100)}%)`}`
+          : "";
+        const connection = status.connected
+          ? "vMix verbunden"
+          : status.error || "vMix verbindet …";
+        const switched = status.switch_count
+          ? ` · ${status.switch_count} Schnitte`
+          : "";
+        $("director-status").textContent =
+          `Auto-Director an · ${connection}${active ? ` · ${active}` : ""}${candidate}${switched}`;
+        if (status.error && status.connected) {
+          $("director-status").textContent += ` · ${status.error}`;
+        }
+      }
+
+      async function loadDirectorConfig() {
+        const response = await fetch("/api/director");
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Director-Einstellungen konnten nicht geladen werden");
+        directorSettings = result;
+        directorStatus = result;
+        $("vmix-host").value = result.vmix_host;
+        $("vmix-port").value = result.vmix_port;
+        $("director-dwell").value = result.switch_dwell_ms;
+        $("director-enabled").checked = result.enabled;
+        renderDirectorStatus();
+      }
+
+      async function refreshDirectorStatus() {
+        try {
+          const response = await fetch("/api/director");
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || "Director-Status nicht erreichbar");
+          directorStatus = result;
+          renderDirectorStatus();
+        } catch (error) {
+          $("director-status").textContent = error.message;
+        }
+      }
+
+      async function saveDirectorSettings() {
+        const settings = {
+          enabled: $("director-enabled").checked,
+          vmix_host: $("vmix-host").value.trim(),
+          vmix_port: Number($("vmix-port").value),
+          switch_dwell_ms: Number($("director-dwell").value),
+        };
+        try {
+          const result = await sendJson("/api/director", settings, "PUT");
+          directorSettings = result;
+          directorStatus = result;
+          $("director-enabled").checked = result.enabled;
+          renderDirectorStatus();
+          return "";
+        } catch (error) {
+          $("director-enabled").checked = Boolean(directorSettings.enabled);
+          $("director-status").textContent = error.message;
+          return error.message;
+        }
+      }
+
+      async function loadVmixInputs() {
+        const button = $("load-vmix-inputs");
+        button.disabled = true;
+        $("director-status").textContent = "vMix-Inputs werden geladen …";
+        try {
+          const response = await fetch("/api/director/inputs");
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || "vMix-Inputs konnten nicht geladen werden");
+          vmixInputs = result.inputs;
+          renderVmixInputSelects(cameraFor(selectedCameraId));
+          $("director-status").textContent =
+            `vMix verbunden · ${vmixInputs.length} Inputs geladen` +
+            `${result.active_input_title ? ` · PGM: ${result.active_input_title}` : ""}`;
+        } catch (error) {
+          $("director-status").textContent = error.message;
+        } finally {
+          button.disabled = false;
+        }
       }
 
       function renderModelCatalog() {
@@ -563,7 +825,7 @@
             if (model.target === "person") $("person-model").value = model.id;
             else $("tracking-mode").value = "face";
             $("model-message").textContent =
-              "Auswahl wird beim Klick auf „Verbinden“ gespeichert.";
+              "Auswahl wird beim Speichern der Kamera übernommen.";
             renderModelCatalog();
           });
           actions.append(selectButton);
@@ -600,86 +862,262 @@
         }
       }
 
-      function fitStage(width, height) {
-        if (!width || !height) return;
-        const ratio = width / height;
-        const availableWidth = $("stream-wrap").clientWidth;
-        const availableHeight = Math.max(240, window.innerHeight - 180);
-        const stageWidth = Math.min(availableWidth, availableHeight * ratio);
-        $("stream-stage").style.width = `${stageWidth}px`;
-        $("stream-stage").style.height = `${stageWidth / ratio}px`;
+      function cameraApi(id, suffix = "") {
+        return `/api/cameras/${encodeURIComponent(id)}${suffix}`;
       }
 
-      function drawZone() {
-        const box = $("zone-box");
-        box.style.left = `${zone.left * 100}%`;
-        box.style.top = `${zone.top * 100}%`;
-        box.style.width = `${(zone.right - zone.left) * 100}%`;
-        box.style.height = `${(zone.bottom - zone.top) * 100}%`;
-      }
-
-      async function saveFollowSettings() {
+      async function toggleCameraFollow(cameraId) {
+        const camera = cameraFor(cameraId);
+        if (!camera) return;
         try {
-          await sendJson("/api/follow/config", {
-            zone,
-            speed: Number($("follow-speed").value),
-            lost_target_action: $("lost-action").value,
-            lost_target_delay_seconds: Number($("lost-delay").value),
-            preset_token: $("preset-select").value || pendingPresetToken || null,
+          await sendJson(cameraApi(cameraId, "/follow"), {
+            enabled: !camera.follow_enabled,
           });
-          $("message").textContent = "Follow-Einstellungen im Tresor gespeichert";
-          return "";
+          await refreshStatus();
         } catch (error) {
           $("message").textContent = error.message;
-          return error.message;
         }
       }
 
-      document.querySelectorAll(".zone-edge").forEach((edge) => {
+      function clearCameraGrid() {
+        for (const tile of cameraTileElements.values()) {
+          const image = tile.querySelector("img");
+          image.src = "";
+          image.dataset.streamUrl = "";
+        }
+        cameraTileElements.clear();
+        $("camera-grid").replaceChildren();
+        cameraProfiles = [];
+        selectedCameraId = "";
+      }
+
+      function makeCameraTile(camera) {
+        const tile = document.createElement("article");
+        tile.className = "camera-tile";
+        tile.dataset.cameraId = camera.id;
+        const head = document.createElement("div");
+        head.className = "camera-tile-head";
+        const select = document.createElement("button");
+        select.className = "camera-select";
+        select.addEventListener("click", () => selectCamera(camera.id));
+        const follow = document.createElement("button");
+        follow.className = "camera-follow";
+        follow.addEventListener("click", () => toggleCameraFollow(camera.id));
+        head.append(select, follow);
+        const preview = document.createElement("div");
+        preview.className = "camera-preview";
+        const image = document.createElement("img");
+        image.alt = `Livebild: ${camera.name}`;
+        const empty = document.createElement("div");
+        empty.className = "camera-preview-empty";
+        empty.textContent = "Kein RTSP-Stream konfiguriert";
+        const overlay = document.createElement("div");
+        overlay.className = "camera-overlay";
+        const cameraZone = document.createElement("div");
+        cameraZone.className = "camera-zone";
+        for (const edgeName of ["left", "right", "top", "bottom"]) {
+          const edge = document.createElement("div");
+          edge.className = `zone-edge ${edgeName}`;
+          edge.dataset.edge = edgeName;
+          edge.title = "Follow-Begrenzung verschieben";
+          wireZoneEdge(edge);
+          cameraZone.append(edge);
+        }
+        const targets = document.createElement("div");
+        targets.className = "camera-targets";
+        overlay.append(cameraZone, targets);
+        const status = document.createElement("div");
+        status.className = "camera-tile-foot";
+        preview.append(image, empty, overlay);
+        tile.append(head, preview, status);
+        return tile;
+      }
+
+      function renderCameraGrid() {
+        const grid = $("camera-grid");
+        const currentIds = new Set(cameraProfiles.map((camera) => camera.id));
+        for (const [id, tile] of cameraTileElements) {
+          if (!currentIds.has(id)) {
+            tile.querySelector("img").src = "";
+            tile.remove();
+            cameraTileElements.delete(id);
+          }
+        }
+        for (const camera of cameraProfiles) {
+          let tile = cameraTileElements.get(camera.id);
+          if (!tile) {
+            tile = makeCameraTile(camera);
+            cameraTileElements.set(camera.id, tile);
+            grid.append(tile);
+          }
+          tile.classList.toggle("selected", camera.id === selectedCameraId);
+          const select = tile.querySelector(".camera-select");
+          select.textContent = camera.name;
+          select.title = `${camera.name} · Einstellungen und manuelle Steuerung auswählen`;
+          const follow = tile.querySelector(".camera-follow");
+          follow.textContent = camera.follow_enabled ? "Follow pausieren" : "Follow starten";
+          follow.classList.toggle("danger", camera.follow_enabled);
+          follow.disabled = !camera.connected || !camera.onvif_configured;
+          const image = tile.querySelector("img");
+          const preview = tile.querySelector(".camera-preview");
+          preview.style.aspectRatio = camera.width && camera.height
+            ? `${camera.width} / ${camera.height}`
+            : "16 / 9";
+          image.alt = `Livebild: ${camera.name}`;
+          const streamUrl = cameraApi(camera.id, "/stream");
+          if (camera.rtsp_configured && image.dataset.streamUrl !== streamUrl) {
+            image.dataset.streamUrl = streamUrl;
+            image.src = streamUrl;
+          } else if (!camera.rtsp_configured && image.dataset.streamUrl) {
+            image.dataset.streamUrl = "";
+            image.src = "";
+          }
+          const previewEmpty = tile.querySelector(".camera-preview-empty");
+          previewEmpty.hidden = camera.connected;
+          previewEmpty.textContent = camera.rtsp_configured
+            ? camera.error || "RTSP verbindet …"
+            : "Kein RTSP-Stream konfiguriert";
+          const status = tile.querySelector(".camera-tile-foot");
+          const rtspLabel = camera.connected
+            ? `RTSP ${camera.width}×${camera.height} · ${Math.round(camera.fps)} fps`
+            : `RTSP ${camera.error || "verbindet …"}`;
+          const ptzLabel = camera.ptz_connected
+            ? "PTZ verbunden"
+            : `PTZ ${camera.ptz_error || "getrennt"}`;
+          const trackerLabel = camera.detection_error
+            ? `Tracker: ${camera.detection_error}`
+            : `${camera.people} Ziele · ${Math.round(camera.detection_duration_ms)} ms`;
+          const poseLabel = camera.head_pose_error
+            ? ` · Kopfpose: ${camera.head_pose_error}`
+            : camera.head_pose_last_at
+              ? ` · Kopfausrichtung ${Math.round(camera.head_pose_score * 100)}%`
+              : "";
+          status.textContent =
+            `${rtspLabel} · ${ptzLabel} · ${trackerLabel}${poseLabel} · ${camera.follow_state}`;
+          status.classList.toggle("live", camera.connected);
+          renderCameraTargets(camera, tile);
+          drawCameraZone(camera, tile);
+        }
+        $("empty").hidden = cameraProfiles.length > 0;
+        $("new-camera").disabled = cameraProfiles.length >= maxCameras;
+        $("new-camera").textContent = cameraProfiles.length >= maxCameras
+          ? `Kameralimit erreicht (${maxCameras})`
+          : "Neue Kamera";
+        updateSelectedStatus(cameraFor(selectedCameraId));
+      }
+
+      function updateSelectedStatus(camera) {
+        const modeLabels = {
+          full_body: "Ganzkörper",
+          upper_body: "Oberkörper",
+          face: "Gesicht",
+        };
+        $("people").textContent = camera?.people || 0;
+        $("dot").classList.toggle("live", Boolean(camera?.connected));
+        $("status").textContent = camera?.connected
+          ? `${camera.width}×${camera.height} · ${Math.round(camera.fps)} fps`
+          : `RTSP ${camera?.error || "Getrennt"}`;
+        $("ptz-dot").classList.toggle("live", Boolean(camera?.ptz_connected));
+        $("ptz-status").textContent = camera?.ptz_connected
+          ? "PTZ Verbunden"
+          : `PTZ ${camera?.ptz_error || "Getrennt"}`;
+        $("tracker-dot").classList.toggle(
+          "live",
+          Boolean(camera?.connected && !camera?.detection_error),
+        );
+        $("tracker-status").textContent = camera
+          ? camera.detection_error
+            ? camera.detection_error
+            : `${modeLabels[camera.tracking_mode]} · ` +
+              `${Math.round(camera.detection_duration_ms)} ms · ` +
+              `${camera.detection_cycle_ms > 0
+                ? `${Math.round(camera.detection_cycle_ms)} ms Abstand`
+                : `alle ${camera.detection_interval_ms} ms`} · ${camera.people} Ziele`
+          : "Keine Kamera ausgewählt";
+        $("follow-status").textContent = camera
+          ? camera.follow_error
+            ? `${camera.follow_state} · ${camera.follow_error}`
+            : `${camera.follow_state}${camera.selected_target_id ? ` · Ziel #${camera.selected_target_id}` : ""}`
+          : "Kamera auswählen";
+        $("follow-toggle").dataset.enabled = camera?.follow_enabled ? "true" : "false";
+        $("follow-toggle").textContent = camera?.follow_enabled
+          ? "Auto-Follow pausieren"
+          : "Auto-Follow starten";
+        $("follow-toggle").disabled = !camera?.connected || !camera?.onvif_configured;
+        $("follow-toggle").classList.toggle("danger", Boolean(camera?.follow_enabled));
+      }
+
+      function drawCameraZone(camera, tile) {
+        const box = tile.querySelector(".camera-zone");
+        const bounds = camera.zone || zone;
+        box.style.left = `${bounds.left * 100}%`;
+        box.style.top = `${bounds.top * 100}%`;
+        box.style.width = `${(bounds.right - bounds.left) * 100}%`;
+        box.style.height = `${(bounds.bottom - bounds.top) * 100}%`;
+        box.style.display = camera.id === selectedCameraId ? "block" : "none";
+      }
+
+      function drawZone() {
+        for (const camera of cameraProfiles) {
+          const tile = cameraTileElements.get(camera.id);
+          if (tile) drawCameraZone(camera, tile);
+        }
+      }
+
+      function wireZoneEdge(edge) {
         edge.addEventListener("pointerdown", (event) => {
           event.preventDefault();
           event.stopPropagation();
           draggingEdge = edge.dataset.edge;
+          draggingCameraId = edge.closest(".camera-tile").dataset.cameraId;
           edge.setPointerCapture(event.pointerId);
         });
         edge.addEventListener("pointermove", (event) => {
-          if (draggingEdge !== edge.dataset.edge) return;
-          const bounds = $("overlay").getBoundingClientRect();
+          if (
+            draggingEdge !== edge.dataset.edge
+            || draggingCameraId !== edge.closest(".camera-tile").dataset.cameraId
+          ) return;
+          const camera = cameraFor(draggingCameraId);
+          const bounds = edge.closest(".camera-overlay").getBoundingClientRect();
           const x = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
           const y = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
-          if (draggingEdge === "left") zone.left = Math.min(x, zone.right - 0.1);
-          if (draggingEdge === "right") zone.right = Math.max(x, zone.left + 0.1);
-          if (draggingEdge === "top") zone.top = Math.min(y, zone.bottom - 0.1);
-          if (draggingEdge === "bottom") zone.bottom = Math.max(y, zone.top + 0.1);
-          drawZone();
+          if (draggingEdge === "left") camera.zone.left = Math.min(x, camera.zone.right - 0.1);
+          if (draggingEdge === "right") camera.zone.right = Math.max(x, camera.zone.left + 0.1);
+          if (draggingEdge === "top") camera.zone.top = Math.min(y, camera.zone.bottom - 0.1);
+          if (draggingEdge === "bottom") camera.zone.bottom = Math.max(y, camera.zone.top + 0.1);
+          if (camera.id === selectedCameraId) zone = { ...camera.zone };
+          drawCameraZone(camera, cameraTileElements.get(camera.id));
         });
         const finishDrag = () => {
           if (draggingEdge !== edge.dataset.edge) return;
+          const cameraId = draggingCameraId;
           draggingEdge = null;
-          saveFollowSettings();
+          draggingCameraId = null;
+          saveCameraFollowSettings(cameraId);
         };
         edge.addEventListener("pointerup", finishDrag);
         edge.addEventListener("pointercancel", finishDrag);
-      });
+      }
 
-      function renderTargets(targets, width, height, selectedId) {
-        const layer = $("targets");
+      function renderCameraTargets(camera, tile) {
+        const layer = tile.querySelector(".camera-targets");
         layer.replaceChildren();
-        if (!width || !height) return;
-        for (const target of targets) {
+        if (!camera.width || !camera.height) return;
+        for (const target of camera.targets || []) {
           const button = document.createElement("button");
-          button.className = `target-box${target.id === selectedId ? " selected" : ""}`;
-          button.style.left = `${target.x / width * 100}%`;
-          button.style.top = `${target.y / height * 100}%`;
-          button.style.width = `${target.w / width * 100}%`;
-          button.style.height = `${target.h / height * 100}%`;
+          button.className = `target-box${target.id === camera.selected_target_id ? " selected" : ""}`;
+          button.style.left = `${target.x / camera.width * 100}%`;
+          button.style.top = `${target.y / camera.height * 100}%`;
+          button.style.width = `${target.w / camera.width * 100}%`;
+          button.style.height = `${target.h / camera.height * 100}%`;
           button.textContent = `#${target.id}`;
-          button.title = `Ziel #${target.id} auswählen`;
+          button.title = `${camera.name}: Ziel #${target.id} auswählen`;
           button.addEventListener("click", async (event) => {
             event.stopPropagation();
             try {
-              await sendJson("/api/follow/target", { target_id: target.id });
-              $("message").textContent = `Ziel #${target.id} ausgewählt`;
+              await selectCamera(camera.id);
+              await sendJson(cameraApi(camera.id, "/target"), { target_id: target.id });
+              $("message").textContent = `${camera.name}: Ziel #${target.id} ausgewählt`;
             } catch (error) {
               $("message").textContent = error.message;
             }
@@ -688,12 +1126,49 @@
         }
       }
 
-      async function loadPresets() {
-        presetsLoaded = true;
+      async function saveCameraFollowSettings(cameraId = selectedCameraId) {
+        const camera = cameraFor(cameraId);
+        if (!camera) return "";
+        const isSelected = camera.id === selectedCameraId;
+        const values = {
+          zone: isSelected ? zone : camera.zone,
+          speed: isSelected ? Number($("follow-speed").value) : camera.follow_speed,
+          lost_target_action: isSelected ? $("lost-action").value : camera.lost_target_action,
+          lost_target_delay_seconds: isSelected
+            ? Number($("lost-delay").value)
+            : camera.lost_target_delay_seconds,
+          preset_token: isSelected
+            ? $("preset-select").value || pendingPresetToken || null
+            : camera.fallback_preset_token || null,
+        };
         try {
-          const response = await fetch("/api/ptz/presets");
+          await sendJson(cameraApi(camera.id, "/follow/config"), values);
+          camera.zone = { ...values.zone };
+          camera.follow_speed = values.speed;
+          camera.lost_target_action = values.lost_target_action;
+          camera.lost_target_delay_seconds = values.lost_target_delay_seconds;
+          camera.fallback_preset_token = values.preset_token;
+          if (isSelected) $("message").textContent = "Follow-Einstellungen gespeichert";
+          return "";
+        } catch (error) {
+          $("message").textContent = error.message;
+          return error.message;
+        }
+      }
+
+      async function saveFollowSettings() {
+        return saveCameraFollowSettings();
+      }
+
+      async function loadPresets(cameraId = selectedCameraId) {
+        const camera = cameraFor(cameraId);
+        if (!camera || !camera.onvif_configured) return "";
+        presetsLoadedFor = cameraId;
+        try {
+          const response = await fetch(cameraApi(cameraId, "/presets"));
           const presets = await response.json();
           if (!response.ok) throw new Error(presets.detail || "Presets konnten nicht geladen werden");
+          if (cameraId !== selectedCameraId) return "";
           const select = $("preset-select");
           select.replaceChildren(new Option("Kein Preset", ""));
           for (const preset of presets) {
@@ -721,7 +1196,9 @@
       $("save").addEventListener("click", async () => {
         $("message").textContent = "";
         try {
-          await sendJson("/api/config", {
+          const previousCameraId = selectedCameraId;
+          const settings = {
+            name: $("camera-name").value.trim(),
             rtsp_url: $("rtsp").value,
             onvif_host: $("host").value,
             onvif_port: Number($("port").value),
@@ -730,27 +1207,69 @@
             tracking_mode: $("tracking-mode").value,
             detection_interval_ms: Number($("detection-interval").value),
             person_model_id: $("person-model").value,
-          });
+            vmix_fullscreen_input: $("vmix-fullscreen-input").value,
+            vmix_presentation_input: $("vmix-presentation-input").value,
+            zone,
+            follow_speed: Number($("follow-speed").value),
+            lost_target_action: $("lost-action").value,
+            lost_target_delay_seconds: Number($("lost-delay").value),
+            preset_token: $("preset-select").value || pendingPresetToken || null,
+          };
+          let savedCameraId = previousCameraId;
+          if (selectedCameraId) {
+            await sendJson(
+              cameraApi(selectedCameraId),
+              settings,
+              "PUT",
+            );
+          } else {
+            const result = await sendJson("/api/cameras", settings);
+            savedCameraId = result.id;
+          }
           $("rtsp").value = "";
           $("password").value = "";
-          $("stream-stage").hidden = false;
-          $("empty").hidden = true;
-          $("stream").src = "/stream?" + Date.now();
-          presetsLoaded = false;
-          const presetError = $("host").value.trim() ? await loadPresets() : "";
-          const settingsError = await saveFollowSettings();
+          await loadVaultConfig(savedCameraId);
+          await refreshStatus();
+          $("message").textContent = "Kamera gespeichert";
+        } catch (error) {
+          $("message").textContent = error.message;
+        }
+      });
+
+      $("new-camera").addEventListener("click", () => {
+        selectedCameraId = "";
+        resetCameraForm();
+        renderCameraGrid();
+        updateSelectedStatus(null);
+      });
+
+      $("delete-camera").addEventListener("click", async () => {
+        const camera = cameraFor(selectedCameraId);
+        if (!camera || !window.confirm(`„${camera.name}“ und ihre Einstellungen löschen?`)) return;
+        try {
+          await sendJson(cameraApi(camera.id), {}, "DELETE");
+          const tile = cameraTileElements.get(camera.id);
+          if (tile) {
+            tile.querySelector("img").src = "";
+            tile.remove();
+            cameraTileElements.delete(camera.id);
+          }
+          selectedCameraId = "";
           await loadVaultConfig();
-          $("message").textContent = presetError
-            ? `Kamera verbunden, Presets konnten nicht geladen werden: ${presetError}`
-            : settingsError || "Konfiguration gespeichert";
+          await refreshStatus();
+          $("message").textContent = `„${camera.name}“ wurde gelöscht`;
         } catch (error) {
           $("message").textContent = error.message;
         }
       });
 
       async function ptz(command) {
+        if (!selectedCameraId) {
+          $("message").textContent = "Bitte zuerst eine Kamera auswählen";
+          return;
+        }
         try {
-          await sendJson("/api/ptz", command);
+          await sendJson(cameraApi(selectedCameraId, "/ptz"), command);
         } catch (error) {
           $("message").textContent = error.message;
         }
@@ -781,9 +1300,10 @@
         });
 
       $("follow-toggle").addEventListener("click", async () => {
+        if (!selectedCameraId) return;
         const enabled = $("follow-toggle").dataset.enabled !== "true";
         try {
-          await sendJson("/api/follow", { enabled });
+          await sendJson(cameraApi(selectedCameraId, "/follow"), { enabled });
           $("message").textContent = enabled ? "Auto-Follow gestartet" : "Auto-Follow pausiert";
         } catch (error) {
           $("message").textContent = error.message;
@@ -791,14 +1311,21 @@
       });
 
       $("deselect-target").addEventListener("click", async () => {
+        if (!selectedCameraId) return;
         try {
-          await sendJson("/api/follow/target", { target_id: null });
+          await sendJson(cameraApi(selectedCameraId, "/target"), { target_id: null });
         } catch (error) {
           $("message").textContent = error.message;
         }
       });
 
       $("save-follow-settings").addEventListener("click", saveFollowSettings);
+      $("save-director-settings").addEventListener("click", saveDirectorSettings);
+      $("director-enabled").addEventListener("change", saveDirectorSettings);
+      $("load-vmix-inputs").addEventListener("click", async () => {
+        const error = await saveDirectorSettings();
+        if (!error) await loadVmixInputs();
+      });
       $("create-vault").addEventListener("click", async () => {
         $("vault-screen-error").textContent = "";
         try {
@@ -849,10 +1376,14 @@
       });
 
       $("show-credentials").addEventListener("click", async () => {
+        if (!selectedCameraId) return;
         const masterPassword = window.prompt("Master-Passwort zum Anzeigen der gespeicherten Zugangsdaten:");
         if (masterPassword === null) return;
         try {
-          const credentials = await sendJson("/api/vault/reveal", { master_password: masterPassword });
+          const credentials = await sendJson(
+            cameraApi(selectedCameraId, "/reveal"),
+            { master_password: masterPassword },
+          );
           $("rtsp").value = credentials.rtsp_url;
           $("password").value = credentials.onvif_password;
           $("message").textContent = "Zugangsdaten wurden nur für diese Sitzung angezeigt";
@@ -862,10 +1393,11 @@
       });
 
       async function deleteCredential(kind) {
+        if (!selectedCameraId) return;
         const label = kind === "rtsp" ? "RTSP-URL" : "ONVIF-Passwort";
         if (!window.confirm(`${label} dauerhaft aus dem Tresor löschen?`)) return;
         try {
-          await sendJson("/api/vault/credentials/delete", { kind });
+          await sendJson(cameraApi(selectedCameraId, "/credentials/delete"), { kind });
           if (kind === "rtsp") $("rtsp").value = "";
           else $("password").value = "";
           await loadVaultConfig();
@@ -885,6 +1417,7 @@
           $("master-current").value = "";
           $("master-new").value = "";
           $("master-new-confirm").value = "";
+          clearCameraGrid();
           document.querySelector("main").hidden = true;
           $("vault-screen").hidden = false;
           $("master-unlock").value = "";
@@ -950,12 +1483,16 @@
         .forEach((id) => $(id).addEventListener("change", saveFollowSettings));
 
       $("save-preset").addEventListener("click", async () => {
+        if (!selectedCameraId) return;
         const name = window.prompt("Name für die aktuelle Kameraposition:");
         if (!name?.trim()) return;
         try {
-          const result = await sendJson("/api/ptz/presets/save", { name: name.trim() });
+          const result = await sendJson(
+            cameraApi(selectedCameraId, "/presets/save"),
+            { name: name.trim() },
+          );
           pendingPresetToken = result.token;
-          presetsLoaded = false;
+          presetsLoadedFor = "";
           await loadPresets();
           $("preset-select").value = result.token;
           await saveFollowSettings();
@@ -965,12 +1502,16 @@
       });
 
       $("goto-preset").addEventListener("click", async () => {
+        if (!selectedCameraId) return;
         if (!$("preset-select").value) {
           $("message").textContent = "Bitte zuerst ein Preset auswählen";
           return;
         }
         try {
-          await sendJson("/api/ptz/presets/goto", { token: $("preset-select").value });
+          await sendJson(
+            cameraApi(selectedCameraId, "/presets/goto"),
+            { token: $("preset-select").value },
+          );
           $("message").textContent = "Preset wird angefahren";
         } catch (error) {
           $("message").textContent = error.message;
@@ -979,79 +1520,21 @@
 
       async function refreshStatus() {
         try {
-          const response = await fetch("/api/status");
+          const response = await fetch("/api/cameras");
           if (!response.ok) throw new Error(`Statusabfrage fehlgeschlagen (${response.status})`);
-          const status = await response.json();
-          if (!settingsLoaded) {
-            $("tracking-mode").value = status.tracking_mode;
-            $("detection-interval").value = status.detection_interval_ms;
-            settingsLoaded = true;
+          const result = await response.json();
+          const previousById = new Map(cameraProfiles.map((camera) => [camera.id, camera]));
+          cameraProfiles = result.cameras.map((camera) => {
+            const previous = previousById.get(camera.id);
+            if (previous && draggingCameraId === camera.id) camera.zone = previous.zone;
+            return camera;
+          });
+          maxCameras = result.max_cameras;
+          if (!cameraFor(selectedCameraId)) {
+            await selectCamera(cameraProfiles[0]?.id || "");
           }
-          if (!followSettingsLoaded) {
-            zone = status.zone;
-            $("follow-speed").value = status.follow_speed;
-            $("speed-label").textContent = `${Math.round(status.follow_speed * 100)}%`;
-            $("lost-action").value = status.lost_target_action;
-            $("lost-delay").value = status.lost_target_delay_seconds;
-            pendingPresetToken = status.fallback_preset_token || "";
-            followSettingsLoaded = true;
-            drawZone();
-          }
-          $("dot").classList.toggle("live", status.connected);
-          $("status").textContent = status.connected
-            ? `${status.width}×${status.height} · ${Math.round(status.fps)} fps`
-            : `RTSP ${status.error || "Getrennt"}`;
-          $("ptz-dot").classList.toggle("live", status.ptz_connected);
-          $("ptz-status").textContent = status.ptz_connected
-            ? "PTZ Verbunden"
-            : `PTZ ${status.ptz_error || "Getrennt"}`;
-          $("tracker-dot").classList.toggle("live", status.connected && !status.detection_error);
-          if (status.detection_error) {
-            $("tracker-status").textContent = status.detection_error;
-          } else if (status.connected && status.detection_last_at > 0) {
-            const modeLabels = {
-              full_body: "Ganzkörper",
-              upper_body: "Oberkörper",
-              face: "Gesicht",
-            };
-            const cycle = status.detection_cycle_ms > 0
-              ? `${Math.round(status.detection_cycle_ms)} ms Abstand`
-              : `alle ${status.detection_interval_ms} ms`;
-            $("tracker-status").textContent =
-              `${modeLabels[status.tracking_mode]} · ` +
-              `${Math.round(status.detection_duration_ms)} ms · ${cycle} · ` +
-              `${status.people} Ziele`;
-          } else {
-            $("tracker-status").textContent = status.connected
-              ? "Tracker startet"
-              : "Tracker wartet auf RTSP";
-          }
-          $("people").textContent = status.people;
-          $("follow-status").textContent = status.follow_error
-            ? `${status.follow_state} · ${status.follow_error}`
-            : `${status.follow_state}${status.selected_target_id ? ` · Ziel #${status.selected_target_id}` : ""}`;
-          $("follow-toggle").dataset.enabled = status.follow_enabled ? "true" : "false";
-          $("follow-toggle").textContent = status.follow_enabled
-            ? "Auto-Follow pausieren"
-            : "Auto-Follow starten";
-          $("follow-toggle").classList.toggle("danger", status.follow_enabled);
-          renderTargets(status.targets, status.width, status.height, status.selected_target_id);
-          if (status.rtsp_configured) {
-            $("stream-stage").hidden = false;
-            $("empty").hidden = true;
-            if (!status.connected && !$("stream").getAttribute("src")) {
-              $("stream").src = "/stream?" + Date.now();
-            }
-            fitStage(status.width || 16, status.height || 9);
-          } else {
-            $("stream-stage").hidden = true;
-            $("empty").hidden = false;
-          }
-          if (status.onvif_configured && !lastOnvifConfigured && !presetsLoaded) {
-            lastOnvifConfigured = true;
-            await loadPresets();
-          }
-          lastOnvifConfigured = status.onvif_configured;
+          renderCameraGrid();
+          await refreshDirectorStatus();
         } catch (error) {
           $("tracker-status").textContent = "Status nicht erreichbar";
           $("message").textContent = error.message;
@@ -1059,14 +1542,6 @@
       }
 
       setInterval(refreshStatus, 1000);
-      window.addEventListener("resize", () => {
-        fitStage(Number($("stream").dataset.width), Number($("stream").dataset.height));
-      });
-      $("stream").addEventListener("load", () => {
-        $("stream").dataset.width = $("stream").naturalWidth;
-        $("stream").dataset.height = $("stream").naturalHeight;
-        fitStage($("stream").naturalWidth, $("stream").naturalHeight);
-      });
       drawZone();
       initializeVaultScreen();
     </script>

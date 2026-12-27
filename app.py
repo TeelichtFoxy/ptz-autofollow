@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -22,6 +23,14 @@ from pydantic import BaseModel, Field, model_validator
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+from director import (
+    DirectorDecisionEngine,
+    DirectorSettings,
+    cut_vmix_input,
+    face_frontalness,
+    fetch_vmix_status,
+)
 
 
 PORT = int(os.getenv("PORT", "8765"))
@@ -48,6 +57,7 @@ VAULT_PATH = CONFIG_ROOT / "ptz-rtsp-autofollow" / "vault.json"
 VAULT_ITERATIONS = 600_000
 DEFAULT_PERSON_MODEL_ID = "yolo11n"
 FACE_MODEL_ID = "yunet_face"
+MAX_CAMERAS = 8
 MODEL_CATALOG = {
     "yolo11n": {
         "name": "YOLO11n",
@@ -94,7 +104,7 @@ class CameraConfig(BaseModel):
     onvif_username: str = ""
     onvif_password: str = ""
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
-    detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    detection_interval_ms: int = Field(default=500, ge=20, le=5000)
     person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
 
 
@@ -134,6 +144,45 @@ class FollowSettings(BaseModel):
     preset_token: str | None = None
 
 
+class CameraProfile(BaseModel):
+    id: str
+    name: str = Field(min_length=1, max_length=64)
+    rtsp_url: str = ""
+    onvif_host: str = ""
+    onvif_port: int = Field(default=80, ge=1, le=65535)
+    onvif_username: str = ""
+    onvif_password: str = ""
+    tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
+    detection_interval_ms: int = Field(default=500, ge=20, le=5000)
+    person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
+    vmix_fullscreen_input: str = Field(default="", max_length=128)
+    vmix_presentation_input: str = Field(default="", max_length=128)
+    zone: Zone = Field(default_factory=Zone)
+    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    lost_target_action: Literal["hold", "preset"] = "preset"
+    lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
+    preset_token: str | None = None
+
+
+class CameraProfileInput(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    rtsp_url: str = ""
+    onvif_host: str = ""
+    onvif_port: int = Field(default=80, ge=1, le=65535)
+    onvif_username: str = ""
+    onvif_password: str = ""
+    tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
+    detection_interval_ms: int = Field(default=500, ge=20, le=5000)
+    person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
+    vmix_fullscreen_input: str = Field(default="", max_length=128)
+    vmix_presentation_input: str = Field(default="", max_length=128)
+    zone: Zone = Field(default_factory=Zone)
+    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    lost_target_action: Literal["hold", "preset"] = "preset"
+    lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
+    preset_token: str | None = None
+
+
 class PresetRequest(BaseModel):
     token: str
 
@@ -149,7 +198,7 @@ class VaultSettings(BaseModel):
     onvif_username: str = ""
     onvif_password: str = ""
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
-    detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    detection_interval_ms: int = Field(default=500, ge=20, le=5000)
     person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
@@ -157,6 +206,34 @@ class VaultSettings(BaseModel):
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
     legacy_imported: bool = False
+    cameras: list[CameraProfile] = Field(default_factory=list, max_length=MAX_CAMERAS)
+    director: DirectorSettings = Field(default_factory=DirectorSettings)
+
+    @model_validator(mode="after")
+    def migrate_legacy_camera(self):
+        if not self.cameras and any(
+            (self.rtsp_url, self.onvif_host, self.onvif_username, self.onvif_password)
+        ):
+            self.cameras = [
+                CameraProfile(
+                    id="00000000000000000000000000000001",
+                    name="Kamera 1",
+                    rtsp_url=self.rtsp_url,
+                    onvif_host=self.onvif_host,
+                    onvif_port=self.onvif_port,
+                    onvif_username=self.onvif_username,
+                    onvif_password=self.onvif_password,
+                    tracking_mode=self.tracking_mode,
+                    detection_interval_ms=self.detection_interval_ms,
+                    person_model_id=self.person_model_id,
+                    zone=self.zone,
+                    follow_speed=self.follow_speed,
+                    lost_target_action=self.lost_target_action,
+                    lost_target_delay_seconds=self.lost_target_delay_seconds,
+                    preset_token=self.preset_token,
+                )
+            ]
+        return self
 
 
 class BrowserCameraSettings(BaseModel):
@@ -171,7 +248,7 @@ class LegacyBrowserSettings(BaseModel):
     remember_credentials: bool = False
     camera: BrowserCameraSettings | None = None
     tracking_mode: Literal["full_body", "upper_body", "face"] = "full_body"
-    detection_interval_ms: int = Field(default=500, ge=100, le=5000)
+    detection_interval_ms: int = Field(default=500, ge=20, le=5000)
     person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
@@ -227,6 +304,9 @@ class CameraState:
     detection_last_at: float = 0
     detection_error: str = ""
     targets: list = field(default_factory=list)
+    head_pose_score: float = 0.0
+    head_pose_last_at: float = 0.0
+    head_pose_error: str = ""
     follow_enabled: bool = False
     follow_state: str = "Aus"
     follow_error: str = ""
@@ -283,6 +363,9 @@ motion_lock = threading.Lock()
 capture = None
 capture_lock = threading.Lock()
 stop_capture = threading.Event()
+inference_lock = threading.Lock()
+camera_runtimes = {}
+camera_runtimes_lock = threading.RLock()
 
 
 def update_state(**changes):
@@ -411,6 +494,7 @@ def apply_vault_settings(settings, key=None, salt=None):
         targets=[],
         people=0,
     )
+    sync_camera_runtimes()
 
 
 def verify_master_password(password):
@@ -427,6 +511,8 @@ def clear_unlocked_settings():
     global lost_target_action, lost_target_delay_seconds, fallback_preset_token
     global selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
     global capture, latest_frame, ptz_cache, ptz_cache_key
+    director_runtime.configure(DirectorSettings())
+    stop_camera_runtimes()
     stop_error = None
     with state_lock:
         was_following = state.follow_enabled
@@ -583,6 +669,445 @@ async def get_vault_config():
     }
 
 
+def save_camera_profiles(profiles):
+    with vault_lock:
+        settings = vault_data.copy()
+        settings.update(
+            cameras=[profile.model_dump() for profile in profiles],
+            rtsp_url="",
+            onvif_host="",
+            onvif_port=80,
+            onvif_username="",
+            onvif_password="",
+        )
+        saved = persist_vault_settings(settings)
+        apply_vault_settings(saved)
+        return saved
+
+
+def mutate_camera_profiles(transform):
+    with vault_lock:
+        if not vault_unlocked:
+            raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+        return save_camera_profiles(transform(camera_profiles()))
+
+
+def camera_profiles():
+    return VaultSettings.model_validate(vault_data).cameras
+
+
+def get_camera_profile(camera_id):
+    profile = next((item for item in camera_profiles() if item.id == camera_id), None)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+    return profile
+
+
+def ensure_unique_camera_name(name, profiles=None, exclude_id=None):
+    profiles = camera_profiles() if profiles is None else profiles
+    normalized = name.strip().casefold()
+    if any(
+        profile.id != exclude_id and profile.name.strip().casefold() == normalized
+        for profile in profiles
+    ):
+        raise HTTPException(status_code=409, detail="Dieser Kameraname wird bereits verwendet")
+
+
+def ensure_unique_vmix_inputs(profiles):
+    used = {}
+    for profile in profiles:
+        for field_name, label in (
+            ("vmix_fullscreen_input", "Full-Screen"),
+            ("vmix_presentation_input", "Presentation"),
+        ):
+            input_key = getattr(profile, field_name)
+            if not input_key:
+                continue
+            if input_key in used:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Der vMix-Input ist bereits {used[input_key]} zugeordnet",
+                )
+            used[input_key] = f"{profile.name} · {label}"
+
+
+@app.get("/api/cameras")
+async def list_cameras():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    result = []
+    for profile in camera_profiles():
+        try:
+            runtime = get_camera_runtime(profile.id)
+            status = runtime.snapshot()
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            status = {}
+        result.append(
+            {
+                **status,
+                "id": profile.id,
+                "name": profile.name,
+                "rtsp_saved": bool(profile.rtsp_url),
+                "onvif_host": profile.onvif_host,
+                "onvif_port": profile.onvif_port,
+                "onvif_username": profile.onvif_username,
+                "onvif_password_saved": bool(profile.onvif_password),
+                "tracking_mode": profile.tracking_mode,
+                "detection_interval_ms": profile.detection_interval_ms,
+                "person_model_id": profile.person_model_id,
+                "vmix_fullscreen_input": profile.vmix_fullscreen_input,
+                "vmix_presentation_input": profile.vmix_presentation_input,
+                "zone": profile.zone.model_dump(),
+                "follow_speed": profile.follow_speed,
+                "lost_target_action": profile.lost_target_action,
+                "lost_target_delay_seconds": profile.lost_target_delay_seconds,
+                "fallback_preset_token": profile.preset_token,
+            }
+        )
+    return {"cameras": result, "max_cameras": MAX_CAMERAS}
+
+
+@app.get("/api/director")
+async def get_director_status():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    return director_runtime.snapshot()
+
+
+@app.put("/api/director")
+async def update_director_settings(settings: DirectorSettings):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    with vault_lock:
+        saved_settings = vault_data.copy()
+        saved_settings["director"] = settings.model_dump()
+        saved = persist_vault_settings(saved_settings)
+        apply_vault_settings(saved)
+    return director_runtime.snapshot()
+
+
+@app.get("/api/director/inputs")
+async def list_vmix_inputs():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    settings = director_runtime.get_settings()
+    try:
+        vmix_state = fetch_vmix_status(settings)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "inputs": [
+            {"key": item.key, "number": item.number, "title": item.title}
+            for item in vmix_state.inputs
+        ],
+        "active_input_key": vmix_state.active_input_key,
+        "active_input_title": vmix_state.active_input_title,
+    }
+
+
+@app.post("/api/cameras")
+async def create_camera(config: CameraProfileInput):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    if not config.rtsp_url.strip():
+        raise HTTPException(status_code=422, detail="RTSP-URL darf nicht leer sein")
+    if not config.name.strip():
+        raise HTTPException(status_code=422, detail="Kameraname darf nicht leer sein")
+    profile = CameraProfile(
+        id=uuid.uuid4().hex,
+        **{
+            **config.model_dump(),
+            "name": config.name.strip(),
+            "rtsp_url": config.rtsp_url.strip(),
+            "onvif_host": config.onvif_host.strip(),
+            "onvif_username": config.onvif_username.strip(),
+            "onvif_password": config.onvif_password,
+        },
+    )
+    def add_profile(profiles):
+        if len(profiles) >= MAX_CAMERAS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Maximal {MAX_CAMERAS} Kameras sind möglich",
+            )
+        ensure_unique_camera_name(config.name, profiles)
+        updated = [*profiles, profile]
+        ensure_unique_vmix_inputs(updated)
+        return updated
+
+    mutate_camera_profiles(add_profile)
+    return {"ok": True, "id": profile.id}
+
+
+@app.put("/api/cameras/{camera_id}")
+async def update_camera(camera_id: str, config: CameraProfileInput):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    if not config.name.strip():
+        raise HTTPException(status_code=422, detail="Kameraname darf nicht leer sein")
+    def update_profile(profiles):
+        current = next((profile for profile in profiles if profile.id == camera_id), None)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+        ensure_unique_camera_name(config.name, profiles, exclude_id=camera_id)
+        values = config.model_dump()
+        values.update(
+            id=camera_id,
+            name=config.name.strip(),
+            rtsp_url=config.rtsp_url.strip() or current.rtsp_url,
+            onvif_host=config.onvif_host.strip(),
+            onvif_username=config.onvif_username.strip(),
+            onvif_password=config.onvif_password or current.onvif_password,
+        )
+        updated = CameraProfile.model_validate(values)
+        result = [updated if profile.id == camera_id else profile for profile in profiles]
+        ensure_unique_vmix_inputs(result)
+        return result
+
+    mutate_camera_profiles(update_profile)
+    return {"ok": True}
+
+
+@app.delete("/api/cameras/{camera_id}")
+async def delete_camera(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    def delete_profile(profiles):
+        if not any(profile.id == camera_id for profile in profiles):
+            raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+        return [profile for profile in profiles if profile.id != camera_id]
+
+    mutate_camera_profiles(delete_profile)
+    return {"ok": True}
+
+
+@app.post("/api/cameras/{camera_id}/reveal")
+async def reveal_camera_credentials(camera_id: str, request: VaultPasswordCheck):
+    verify_master_password(request.master_password)
+    profile = get_camera_profile(camera_id)
+    return JSONResponse(
+        {
+            "rtsp_url": profile.rtsp_url,
+            "onvif_password": profile.onvif_password,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/cameras/{camera_id}/credentials/delete")
+async def delete_camera_credential(camera_id: str, request: CredentialRemoval):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    def clear_credential(profiles):
+        current = next((profile for profile in profiles if profile.id == camera_id), None)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+        updated = current.model_copy(deep=True)
+        if request.kind == "rtsp":
+            updated.rtsp_url = ""
+        else:
+            updated.onvif_password = ""
+        return [updated if profile.id == camera_id else profile for profile in profiles]
+
+    mutate_camera_profiles(clear_credential)
+    return {"ok": True}
+
+
+@app.get("/api/cameras/{camera_id}/status")
+async def get_camera_status(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    return get_camera_runtime(camera_id).snapshot()
+
+
+@app.post("/api/cameras/{camera_id}/target")
+async def select_camera_target(camera_id: str, selection: TargetSelection):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    with runtime.state_lock:
+        targets = runtime.state.targets
+        connected = runtime.state.connected
+        was_following = runtime.state.follow_enabled
+    if selection.target_id is not None and not any(
+        target["id"] == selection.target_id for target in targets
+    ):
+        raise HTTPException(status_code=404, detail="Dieses Ziel ist nicht mehr im Bild")
+    if not connected:
+        raise HTTPException(status_code=409, detail="RTSP-Stream ist nicht verbunden")
+    if was_following:
+        runtime.update_state(follow_enabled=False)
+        try:
+            runtime.perform_ptz(stop=True)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"PTZ konnte nicht gestoppt werden: {exc}") from exc
+    with runtime.follow_lock:
+        runtime.selected_target_id = selection.target_id
+    runtime.update_state(
+        follow_state="Ziel ausgewählt" if selection.target_id is not None else "Kein Ziel ausgewählt",
+        follow_error="",
+    )
+    return {"ok": True, "selected_target_id": selection.target_id}
+
+
+@app.post("/api/cameras/{camera_id}/follow/config")
+async def configure_camera_follow(camera_id: str, settings: FollowSettings):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    def update_follow_settings(profiles):
+        current = next((profile for profile in profiles if profile.id == camera_id), None)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+        updated = current.model_copy(
+            update={
+                "zone": settings.zone,
+                "follow_speed": settings.speed,
+                "lost_target_action": settings.lost_target_action,
+                "lost_target_delay_seconds": settings.lost_target_delay_seconds,
+                "preset_token": settings.preset_token,
+            },
+            deep=True,
+        )
+        return [updated if profile.id == camera_id else profile for profile in profiles]
+
+    mutate_camera_profiles(update_follow_settings)
+    return {"ok": True}
+
+
+@app.post("/api/cameras/{camera_id}/follow")
+async def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    profile = runtime.get_profile()
+    with runtime.state_lock:
+        connected = runtime.state.connected
+        targets = runtime.state.targets
+        currently_following = runtime.state.follow_enabled
+    with runtime.follow_lock:
+        target_id = runtime.selected_target_id
+    if toggle.enabled:
+        if not connected:
+            raise HTTPException(status_code=409, detail="RTSP-Stream ist nicht verbunden")
+        if not profile.onvif_host:
+            raise HTTPException(status_code=409, detail="ONVIF/PTZ ist nicht konfiguriert")
+        if target_id is None or not any(target["id"] == target_id for target in targets):
+            raise HTTPException(status_code=409, detail="Bitte zuerst ein Ziel im Bild auswählen")
+        if profile.lost_target_action == "preset" and not profile.preset_token:
+            raise HTTPException(status_code=409, detail="Bitte ein Rückkehr-Preset auswählen")
+        try:
+            with runtime.motion_lock:
+                runtime.ptz_context()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"ONVIF-Verbindung fehlgeschlagen: {exc}") from exc
+        runtime.update_state(
+            follow_enabled=True,
+            follow_state="Folgt dem ausgewählten Ziel",
+            follow_error="",
+        )
+    else:
+        runtime.update_state(follow_enabled=False, follow_state="Pausiert")
+        if currently_following:
+            try:
+                runtime.perform_ptz(stop=True)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"PTZ konnte nicht gestoppt werden: {exc}") from exc
+    return {"ok": True, "enabled": toggle.enabled}
+
+
+@app.post("/api/cameras/{camera_id}/ptz")
+async def move_camera_ptz(camera_id: str, command: PTZCommand):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    was_following = runtime.state.follow_enabled
+    runtime.update_state(follow_enabled=False, follow_state="Manuell", follow_error="")
+    try:
+        if was_following:
+            runtime.perform_ptz(stop=True)
+        runtime.perform_ptz(command.pan, command.tilt, command.zoom, command.stop)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"PTZ-Steuerung fehlgeschlagen: {exc}") from exc
+
+
+@app.get("/api/cameras/{camera_id}/presets")
+async def list_camera_presets(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    try:
+        return get_camera_runtime(camera_id).list_presets()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Presets konnten nicht geladen werden: {exc}") from exc
+
+
+@app.post("/api/cameras/{camera_id}/presets/goto")
+async def goto_camera_preset(camera_id: str, request: PresetRequest):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    runtime.update_state(follow_enabled=False, follow_state="Manuell · Preset-Fahrt")
+    try:
+        runtime.perform_ptz(stop=True)
+        runtime.goto_preset(request.token)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Preset-Fahrt fehlgeschlagen: {exc}") from exc
+
+
+@app.post("/api/cameras/{camera_id}/presets/save")
+async def save_camera_preset(camera_id: str, request: SavePresetRequest):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    runtime.update_state(follow_enabled=False, follow_state="Manuell · Preset speichern")
+    try:
+        runtime.perform_ptz(stop=True)
+        with runtime.motion_lock:
+            _, ptz, profile_token = runtime.ptz_context()
+            preset_request = ptz.create_type("SetPreset")
+            preset_request.ProfileToken = profile_token
+            preset_request.PresetName = request.name.strip()
+            token = ptz.SetPreset(preset_request)
+        runtime.update_state(follow_enabled=False, follow_state="Preset gespeichert")
+        return {"ok": True, "token": token}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Preset konnte nicht gespeichert werden: {exc}") from exc
+
+
+@app.get("/api/cameras/{camera_id}/stream")
+async def camera_video_stream(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+
+    async def generate():
+        boundary = b"--frame\r\n"
+        while vault_unlocked and not runtime.stop_event.is_set():
+            with runtime.frame_lock:
+                frame = runtime.frame
+            if frame:
+                yield (
+                    boundary
+                    + b"Content-Type: image/jpeg\r\n"
+                    + b"Content-Length: "
+                    + str(len(frame)).encode()
+                    + b"\r\n\r\n"
+                    + frame
+                    + b"\r\n"
+                )
+            await asyncio.sleep(0.1)
+
+    return StreamingResponse(
+        generate(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
 @app.get("/api/models")
 async def list_models():
     if not vault_unlocked:
@@ -636,10 +1161,17 @@ async def download_model(model_id: str):
 async def reveal_vault_credentials(request: VaultPasswordCheck):
     verify_master_password(request.master_password)
     settings = VaultSettings.model_validate(vault_data)
+    if settings.cameras:
+        profile = settings.cameras[0]
+        rtsp_url = profile.rtsp_url
+        onvif_password = profile.onvif_password
+    else:
+        rtsp_url = settings.rtsp_url
+        onvif_password = settings.onvif_password
     return JSONResponse(
         {
-            "rtsp_url": settings.rtsp_url,
-            "onvif_password": settings.onvif_password,
+            "rtsp_url": rtsp_url,
+            "onvif_password": onvif_password,
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -655,6 +1187,13 @@ async def delete_vault_credential(request: CredentialRemoval):
         settings["rtsp_url"] = ""
     else:
         settings["onvif_password"] = ""
+    profiles = VaultSettings.model_validate(settings).cameras
+    for profile in profiles:
+        if request.kind == "rtsp":
+            profile.rtsp_url = ""
+        else:
+            profile.onvif_password = ""
+    settings["cameras"] = [profile.model_dump() for profile in profiles]
     settings = persist_vault_settings(settings)
     apply_vault_settings(settings)
     if request.kind == "rtsp":
@@ -684,21 +1223,23 @@ async def change_vault_password(request: VaultPasswordChange):
 
 @app.post("/api/vault/lock")
 async def lock_vault():
-    if not vault_unlocked:
-        return {"ok": True}
-    stop_error = clear_unlocked_settings()
-    return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
+    with vault_lock:
+        if not vault_unlocked:
+            return {"ok": True}
+        stop_error = clear_unlocked_settings()
+        return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
 
 
 @app.post("/api/vault/delete")
 async def delete_vault(request: VaultDeleteRequest):
-    verify_master_password(request.master_password)
-    try:
-        VAULT_PATH.unlink()
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Tresor konnte nicht gelöscht werden: {exc}") from exc
-    stop_error = clear_unlocked_settings()
-    return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
+    with vault_lock:
+        verify_master_password(request.master_password)
+        try:
+            VAULT_PATH.unlink()
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Tresor konnte nicht gelöscht werden: {exc}") from exc
+        stop_error = clear_unlocked_settings()
+        return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
 
 
 def record_detection(people, duration_ms, cycle_ms, targets):
@@ -754,6 +1295,54 @@ def load_model_file(model_id):
         raise
 
 
+def create_face_detector():
+    model_path = load_model_file(FACE_MODEL_ID)
+    return cv2.FaceDetectorYN.create(
+        str(model_path),
+        "",
+        (640, 480),
+        0.8,
+        0.3,
+        5000,
+    )
+
+
+def ensure_face_detector():
+    global face_detector
+    with model_lock:
+        if face_detector is None:
+            face_detector = create_face_detector()
+        return face_detector
+
+
+def detect_head_pose_score(frame, target_bounds=None):
+    with inference_lock:
+        detector = ensure_face_detector()
+        height, width = frame.shape[:2]
+        detector.setInputSize((width, height))
+        _, faces = detector.detect(frame)
+        if faces is None:
+            return 0.0
+        scores = []
+        for face in faces:
+            if target_bounds is not None:
+                center_x = (float(face[0]) + float(face[2]) / 2) / width
+                center_y = (float(face[1]) + float(face[3]) / 2) / height
+                target_x, target_y, target_width, target_height = target_bounds
+                padding_x = target_width * 0.1
+                padding_y = target_height * 0.1
+                if not (
+                    target_x - padding_x <= center_x <= target_x + target_width + padding_x
+                    and target_y - padding_y <= center_y <= target_y + target_height + padding_y
+                ):
+                    continue
+            frontal = face_frontalness(face)
+            face_size = min(float(face[2]), float(face[3]))
+            size_factor = min(1.0, face_size / 100)
+            scores.append(frontal * (0.75 + 0.25 * size_factor))
+        return max(scores, default=0.0)
+
+
 def ensure_detector_models(mode, selected_person_model_id):
     global person_net, person_net_id, face_detector
     with model_lock:
@@ -770,15 +1359,7 @@ def ensure_detector_models(mode, selected_person_model_id):
             person_net_id = selected_person_model_id
         if mode == "face" and face_detector is None:
             update_state(detection_error="Gesichtsmodell wird geladen …")
-            model_path = load_model_file(FACE_MODEL_ID)
-            face_detector = cv2.FaceDetectorYN.create(
-                str(model_path),
-                "",
-                (640, 480),
-                0.8,
-                0.3,
-                5000,
-            )
+            face_detector = create_face_detector()
         update_state(detection_error="")
 
 
@@ -892,7 +1473,12 @@ def open_capture(url):
         update_state(connected=False, error="RTSP URL is not configured")
         return None
 
-    new_capture = cv2.VideoCapture(url)
+    try:
+        new_capture = cv2.VideoCapture(url)
+    except cv2.error as exc:
+        LOGGER.exception("RTSP-Verbindung konnte nicht geöffnet werden")
+        update_state(connected=False, error=str(exc))
+        return None
     new_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not new_capture.isOpened():
         new_capture.release()
@@ -910,6 +1496,11 @@ def open_capture(url):
 
 
 def detect_targets(frame, mode, selected_person_model_id=None):
+    with inference_lock:
+        return _detect_targets(frame, mode, selected_person_model_id)
+
+
+def _detect_targets(frame, mode, selected_person_model_id=None):
     selected_person_model_id = selected_person_model_id or person_model_id
     ensure_detector_models(mode, selected_person_model_id)
     height, width = frame.shape[:2]
@@ -1050,6 +1641,972 @@ def follow_velocity(target, width, height, zone, speed):
     return pan, tilt, zoom
 
 
+class CameraRuntime:
+    def __init__(self, profile):
+        self.profile = profile
+        self.profile_lock = threading.RLock()
+        self.state = CameraState()
+        self.state_lock = threading.Lock()
+        self.capture = None
+        self.capture_lock = threading.Lock()
+        self.frame = None
+        self.frame_lock = threading.Lock()
+        self.director_frame = None
+        self.director_frame_at = 0.0
+        self.director_frame_lock = threading.Lock()
+        self.tracks = []
+        self.next_target_id = 1
+        self.track_lock = threading.Lock()
+        self.selected_target_id = None
+        self.follow_lock = threading.Lock()
+        self.motion_lock = threading.Lock()
+        self.ptz_cache = None
+        self.ptz_cache_key = None
+        self.ptz_cache_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.threads = []
+
+    def get_profile(self):
+        with self.profile_lock:
+            return self.profile.model_copy(deep=True)
+
+    def update_profile(self, profile):
+        old = self.get_profile()
+        if old == profile:
+            return
+        ptz_changed = (
+            old.onvif_host,
+            old.onvif_port,
+            old.onvif_username,
+            old.onvif_password,
+        ) != (
+            profile.onvif_host,
+            profile.onvif_port,
+            profile.onvif_username,
+            profile.onvif_password,
+        )
+        detection_changed = (
+            old.rtsp_url != profile.rtsp_url
+            or old.tracking_mode != profile.tracking_mode
+            or old.person_model_id != profile.person_model_id
+        )
+        with self.state_lock:
+            was_following = self.state.follow_enabled
+        if was_following and (ptz_changed or detection_changed) and old.onvif_host:
+            try:
+                self.perform_ptz(stop=True)
+            except Exception:
+                LOGGER.exception("PTZ konnte beim Ändern der Kameradaten nicht gestoppt werden")
+        with self.profile_lock:
+            self.profile = profile
+        if old.rtsp_url != profile.rtsp_url:
+            with self.capture_lock:
+                if self.capture is not None:
+                    self.capture.release()
+                    self.capture = None
+            with self.state_lock:
+                self.state.connected = False
+                self.state.error = ""
+        if (
+            old.onvif_host,
+            old.onvif_port,
+            old.onvif_username,
+            old.onvif_password,
+        ) != (
+            profile.onvif_host,
+            profile.onvif_port,
+            profile.onvif_username,
+            profile.onvif_password,
+        ):
+            with self.ptz_cache_lock:
+                self.ptz_cache = None
+                self.ptz_cache_key = None
+            with self.state_lock:
+                self.state.ptz_connected = False
+                self.state.ptz_error = "Verbindung wird geprüft"
+        if detection_changed:
+            with self.track_lock:
+                self.tracks.clear()
+                self.next_target_id = 1
+                self.selected_target_id = None
+            with self.state_lock:
+                self.state.targets = []
+                self.state.people = 0
+                self.state.detection_last_at = 0
+                self.state.head_pose_score = 0
+                self.state.head_pose_last_at = 0
+                self.state.head_pose_error = ""
+        if ptz_changed or detection_changed:
+            with self.state_lock:
+                self.state.follow_enabled = False
+                self.state.follow_state = "Einstellungen geändert"
+
+    def start(self):
+        if self.threads:
+            return
+        self.threads = [
+            threading.Thread(target=self.capture_loop, daemon=True),
+            threading.Thread(target=self.ptz_keepalive_loop, daemon=True),
+            threading.Thread(target=self.auto_follow_loop, daemon=True),
+        ]
+        for thread in self.threads:
+            thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        profile = self.get_profile()
+        with self.state_lock:
+            self.state.follow_enabled = False
+            self.state.follow_state = "Kamera entfernt oder Tresor gesperrt"
+        if profile.onvif_host:
+            try:
+                self.perform_ptz(stop=True)
+            except Exception:
+                LOGGER.exception("PTZ konnte beim Entfernen/Sperren nicht gestoppt werden")
+        with self.capture_lock:
+            if self.capture is not None:
+                self.capture.release()
+                self.capture = None
+        with self.director_frame_lock:
+            self.director_frame = None
+            self.director_frame_at = 0.0
+        with self.frame_lock:
+            self.frame = None
+        for thread in self.threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=2)
+        self.threads.clear()
+
+    def snapshot(self):
+        profile = self.get_profile()
+        with self.state_lock:
+            status = vars(self.state).copy()
+        status["vault_unlocked"] = vault_unlocked
+        with self.follow_lock:
+            selected_target_id = self.selected_target_id
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            **status,
+            "rtsp_configured": bool(profile.rtsp_url),
+            "onvif_configured": bool(profile.onvif_host),
+            "tracking_mode": profile.tracking_mode,
+            "detection_interval_ms": profile.detection_interval_ms,
+            "person_model_id": profile.person_model_id,
+            "zone": profile.zone.model_dump(),
+            "follow_speed": profile.follow_speed,
+            "lost_target_action": profile.lost_target_action,
+            "lost_target_delay_seconds": profile.lost_target_delay_seconds,
+            "fallback_preset_token": profile.preset_token,
+            "selected_target_id": selected_target_id,
+            "rtsp_saved": bool(profile.rtsp_url),
+            "onvif_password_saved": bool(profile.onvif_password),
+        }
+
+    def get_director_frame(self):
+        with self.director_frame_lock:
+            return self.director_frame, self.director_frame_at
+
+    def get_director_target_bounds(self):
+        profile = self.get_profile()
+        with self.state_lock:
+            if not self.state.connected or self.state.width <= 0 or self.state.height <= 0:
+                return None
+            targets = [target.copy() for target in self.state.targets]
+            width, height = self.state.width, self.state.height
+        with self.follow_lock:
+            selected_target_id = self.selected_target_id
+        target = next(
+            (item for item in targets if item["id"] == selected_target_id),
+            None,
+        )
+        if target is None and targets:
+            target = max(targets, key=lambda item: item["w"] * item["h"])
+        if target is None:
+            return None
+        return (
+            target["x"] / width,
+            target["y"] / height,
+            target["w"] / width,
+            target["h"] / height,
+        )
+
+    def assign_target_ids(self, boxes):
+        with self.track_lock:
+            unmatched = set(range(len(self.tracks)))
+            targets = []
+            for box in boxes:
+                best_index = None
+                best_iou = 0.1
+                for index in unmatched:
+                    overlap = box_iou(box, self.tracks[index]["box"])
+                    if overlap > best_iou:
+                        best_iou = overlap
+                        best_index = index
+                if best_index is None:
+                    target_id = self.next_target_id
+                    self.next_target_id += 1
+                else:
+                    target_id = self.tracks[best_index]["id"]
+                    unmatched.remove(best_index)
+                targets.append({"id": target_id, "box": box})
+            self.tracks = targets
+            return [
+                {
+                    "id": target["id"],
+                    "x": target["box"][0],
+                    "y": target["box"][1],
+                    "w": target["box"][2],
+                    "h": target["box"][3],
+                }
+                for target in targets
+            ]
+
+    def open_capture(self, url):
+        if not url:
+            self.update_state(connected=False, error="RTSP-URL nicht konfiguriert")
+            return None
+        try:
+            new_capture = cv2.VideoCapture(url)
+        except cv2.error as exc:
+            LOGGER.exception("RTSP-Verbindung konnte nicht geöffnet werden")
+            self.update_state(connected=False, error=str(exc))
+            return None
+        new_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not new_capture.isOpened():
+            new_capture.release()
+            self.update_state(connected=False, error="RTSP-Verbindung fehlgeschlagen")
+            return None
+        self.update_state(
+            connected=True,
+            width=int(new_capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            height=int(new_capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            fps=float(new_capture.get(cv2.CAP_PROP_FPS) or 0),
+            error="",
+        )
+        return new_capture
+
+    def update_state(self, **changes):
+        with self.state_lock:
+            for key, value in changes.items():
+                setattr(self.state, key, value)
+
+    def capture_loop(self):
+        reconnect_at = 0
+        next_detection_at = 0
+        previous_detection_at = 0
+        detection_profile = None
+        next_preview_at = 0
+        next_director_frame_at = 0
+        while not self.stop_event.is_set():
+            if not vault_unlocked:
+                time.sleep(0.25)
+                continue
+            profile = self.get_profile()
+            next_detection_profile = (
+                profile.rtsp_url,
+                profile.tracking_mode,
+                profile.detection_interval_ms,
+                profile.person_model_id,
+            )
+            if next_detection_profile != detection_profile:
+                detection_profile = next_detection_profile
+                next_detection_at = 0
+                previous_detection_at = 0
+            if not profile.rtsp_url:
+                self.update_state(connected=False, error="RTSP-URL nicht konfiguriert")
+                time.sleep(0.5)
+                continue
+            with self.capture_lock:
+                current_capture = self.capture
+                is_open = current_capture is not None and current_capture.isOpened()
+            if not is_open:
+                now = time.time()
+                if now >= reconnect_at:
+                    new_capture = self.open_capture(profile.rtsp_url)
+                    with self.capture_lock:
+                        if profile.rtsp_url == self.get_profile().rtsp_url:
+                            self.capture = new_capture
+                        elif new_capture is not None:
+                            new_capture.release()
+                    reconnect_at = now + 3
+                time.sleep(0.1)
+                continue
+            ok, frame = current_capture.read()
+            if not ok:
+                self.update_state(
+                    connected=False,
+                    error="Stream unterbrochen",
+                    targets=[],
+                    people=0,
+                    detection_duration_ms=0,
+                    detection_cycle_ms=0,
+                    detection_last_at=0,
+                )
+                with self.track_lock:
+                    self.tracks.clear()
+                previous_detection_at = 0
+                with self.capture_lock:
+                    current_capture.release()
+                    if self.capture is current_capture:
+                        self.capture = None
+                reconnect_at = time.time() + 2
+                continue
+
+            now = time.monotonic()
+            if director_runtime.is_enabled():
+                if now >= next_director_frame_at:
+                    height, width = frame.shape[:2]
+                    scale = min(1.0, 640 / max(width, height))
+                    director_frame = (
+                        cv2.resize(
+                            frame,
+                            (round(width * scale), round(height * scale)),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        if scale < 1
+                        else frame.copy()
+                    )
+                    with self.director_frame_lock:
+                        self.director_frame = director_frame
+                        self.director_frame_at = now
+                    next_director_frame_at = now + 0.1
+            elif self.director_frame is not None:
+                with self.director_frame_lock:
+                    self.director_frame = None
+                    self.director_frame_at = 0.0
+                self.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=0.0,
+                    head_pose_error="",
+                )
+            if now >= next_detection_at:
+                detection_started_at = time.monotonic()
+                try:
+                    boxes = detect_targets(
+                        frame,
+                        profile.tracking_mode,
+                        profile.person_model_id,
+                    )
+                except Exception as exc:
+                    LOGGER.exception("Personenerkennung fehlgeschlagen: Kamera %s", profile.id)
+                    with self.track_lock:
+                        self.tracks.clear()
+                    self.update_state(targets=[], people=0, detection_error=str(exc))
+                    next_detection_at = time.monotonic() + 5
+                else:
+                    detection_finished_at = time.monotonic()
+                    targets = self.assign_target_ids(boxes)
+                    self.update_state(
+                        people=len(boxes),
+                        detection_duration_ms=(detection_finished_at - detection_started_at) * 1000,
+                        detection_cycle_ms=(detection_started_at - previous_detection_at) * 1000
+                        if previous_detection_at
+                        else 0,
+                        detection_runs=self.state.detection_runs + 1,
+                        detection_last_at=time.time(),
+                        targets=targets,
+                        detection_error="",
+                    )
+                    previous_detection_at = detection_started_at
+                    next_detection_at = (
+                        detection_finished_at + profile.detection_interval_ms / 1000
+                    )
+
+            with self.state_lock:
+                targets_to_draw = [target.copy() for target in self.state.targets]
+            with self.follow_lock:
+                selected = self.selected_target_id
+            mode_label = {
+                "full_body": "Ganzkörper",
+                "upper_body": "Oberkörper",
+                "face": "Gesicht",
+            }[profile.tracking_mode]
+            for target in targets_to_draw:
+                x, y, w, h = target["x"], target["y"], target["w"], target["h"]
+                color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
+                cv2.rectangle(frame, (x, y), (x + w, y + h), color, 3)
+                cv2.putText(
+                    frame,
+                    f"{mode_label} #{target['id']}",
+                    (x, max(y - 8, 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2,
+                    cv2.LINE_AA,
+                )
+            preview_at = time.monotonic()
+            if preview_at >= next_preview_at:
+                preview = frame
+                preview_scale = min(1.0, 960 / max(frame.shape[:2]))
+                if preview_scale < 1:
+                    preview = cv2.resize(
+                        frame,
+                        (
+                            round(frame.shape[1] * preview_scale),
+                            round(frame.shape[0] * preview_scale),
+                        ),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                ok, encoded = cv2.imencode(
+                    ".jpg",
+                    preview,
+                    [cv2.IMWRITE_JPEG_QUALITY, 75],
+                )
+                if ok:
+                    with self.frame_lock:
+                        self.frame = encoded.tobytes()
+                    self.update_state(last_frame_at=time.time())
+                next_preview_at = preview_at + 0.1
+            time.sleep(0.01)
+
+    def ptz_context(self):
+        profile = self.get_profile()
+        if not vault_unlocked:
+            raise HTTPException(status_code=423, detail="Tresor ist gesperrt")
+        if not profile.onvif_host:
+            raise HTTPException(status_code=400, detail="ONVIF ist nicht konfiguriert")
+        config_key = (
+            profile.onvif_host,
+            profile.onvif_port,
+            profile.onvif_username,
+            profile.onvif_password,
+        )
+        with self.ptz_cache_lock:
+            if self.ptz_cache is not None and self.ptz_cache_key == config_key:
+                return self.ptz_cache
+            camera = create_ptz_connection(profile)
+            media = camera.create_media_service()
+            profiles = media.GetProfiles()
+            if not profiles:
+                raise RuntimeError("Kamera hat keine Medienprofile")
+            context = (camera, camera.create_ptz_service(), profiles[0].token)
+            self.ptz_cache = context
+            self.ptz_cache_key = config_key
+            return context
+
+    def perform_ptz(self, pan=0, tilt=0, zoom=0, stop=False):
+        with self.motion_lock:
+            self._perform_ptz_locked(pan, tilt, zoom, stop)
+
+    def perform_auto_ptz(self, pan=0, tilt=0, zoom=0, stop=False):
+        with self.motion_lock:
+            with self.state_lock:
+                if not self.state.follow_enabled:
+                    return False
+            self._perform_ptz_locked(pan, tilt, zoom, stop)
+            return True
+
+    def _perform_ptz_locked(self, pan=0, tilt=0, zoom=0, stop=False):
+        _, ptz, profile_token = self.ptz_context()
+        try:
+            if stop:
+                request = ptz.create_type("Stop")
+                request.ProfileToken = profile_token
+                request.PanTilt = True
+                request.Zoom = True
+                ptz.Stop(request)
+                return
+            request = ptz.create_type("ContinuousMove")
+            request.ProfileToken = profile_token
+            request.Velocity = {
+                "PanTilt": {
+                    "x": max(-1.0, min(1.0, pan)),
+                    "y": max(-1.0, min(1.0, tilt)),
+                },
+                "Zoom": {"x": max(-1.0, min(1.0, zoom))},
+            }
+            request.Timeout = "PT1S"
+            ptz.ContinuousMove(request)
+        except Exception:
+            with self.ptz_cache_lock:
+                self.ptz_cache = None
+                self.ptz_cache_key = None
+            raise
+
+    def goto_preset(self, token):
+        with self.motion_lock:
+            self._goto_preset_locked(token)
+
+    def auto_goto_preset(self, token):
+        with self.motion_lock:
+            with self.state_lock:
+                if not self.state.follow_enabled:
+                    return False
+            self._goto_preset_locked(token)
+            return True
+
+    def _goto_preset_locked(self, token):
+        _, ptz, profile_token = self.ptz_context()
+        request = ptz.create_type("GotoPreset")
+        request.ProfileToken = profile_token
+        request.PresetToken = token
+        ptz.GotoPreset(request)
+
+    def list_presets(self):
+        with self.motion_lock:
+            _, ptz, profile_token = self.ptz_context()
+            request = ptz.create_type("GetPresets")
+            request.ProfileToken = profile_token
+            return [
+                {"token": preset.token, "name": preset.Name or preset.token}
+                for preset in ptz.GetPresets(request)
+            ]
+
+    def ptz_keepalive_loop(self):
+        while not self.stop_event.is_set():
+            profile = self.get_profile()
+            if vault_unlocked and profile.onvif_host:
+                try:
+                    with self.motion_lock:
+                        self.ptz_context()
+                    self.update_state(
+                        ptz_connected=True,
+                        ptz_error="",
+                        ptz_last_check_at=time.time(),
+                    )
+                except Exception as exc:
+                    self.update_state(
+                        ptz_connected=False,
+                        ptz_error=str(exc),
+                        ptz_last_check_at=time.time(),
+                    )
+            else:
+                self.update_state(
+                    ptz_connected=False,
+                    ptz_error="Tresor gesperrt" if not vault_unlocked else "Nicht konfiguriert",
+                    ptz_last_check_at=time.time(),
+                )
+            self.stop_event.wait(10)
+
+    def auto_follow_loop(self):
+        last_velocity = None
+        last_command_at = 0
+        last_evaluated_detection_at = 0
+        lost_since = None
+        preset_returned = False
+        while not self.stop_event.is_set():
+            profile = self.get_profile()
+            with self.state_lock:
+                enabled = self.state.follow_enabled
+                connected = self.state.connected
+                width, height = self.state.width, self.state.height
+                targets = [target.copy() for target in self.state.targets]
+                detection_at = self.state.detection_last_at
+            with self.follow_lock:
+                target_id = self.selected_target_id
+            if not enabled:
+                last_velocity = None
+                last_evaluated_detection_at = 0
+                lost_since = None
+                preset_returned = False
+                self.stop_event.wait(0.2)
+                continue
+            if not connected or not profile.onvif_host:
+                if last_velocity is not None:
+                    try:
+                        self.perform_auto_ptz(stop=True)
+                    except Exception:
+                        LOGGER.exception("PTZ-Stop bei Streamverlust fehlgeschlagen")
+                    last_velocity = None
+                self.update_state(follow_state="Wartet auf Kamera oder ONVIF")
+                self.stop_event.wait(0.2)
+                continue
+            target = next((item for item in targets if item["id"] == target_id), None)
+            if target is None:
+                now = time.monotonic()
+                lost_since = lost_since or now
+                if last_velocity is not None:
+                    try:
+                        self.perform_auto_ptz(stop=True)
+                        last_velocity = None
+                    except Exception as exc:
+                        LOGGER.exception("PTZ-Stop nach Zielverlust fehlgeschlagen")
+                        self.update_state(follow_error=str(exc))
+                elapsed = now - lost_since
+                if (
+                    profile.lost_target_action == "preset"
+                    and profile.preset_token
+                    and elapsed >= profile.lost_target_delay_seconds
+                    and not preset_returned
+                ):
+                    try:
+                        if self.auto_goto_preset(profile.preset_token):
+                            preset_returned = True
+                            self.update_state(
+                                follow_state="Ziel verloren · zurück zum Preset",
+                                follow_error="",
+                            )
+                    except Exception as exc:
+                        LOGGER.exception("Preset-Rückkehr fehlgeschlagen")
+                        self.update_state(
+                            follow_state="Preset-Rückkehr fehlgeschlagen",
+                            follow_error=str(exc),
+                        )
+                else:
+                    self.update_state(follow_state="Ziel verloren · halte Position")
+                self.stop_event.wait(0.2)
+                continue
+            lost_since = None
+            preset_returned = False
+            if detection_at <= last_evaluated_detection_at:
+                self.stop_event.wait(0.1)
+                continue
+            last_evaluated_detection_at = detection_at
+            velocity = follow_velocity(target, width, height, profile.zone.model_dump(), profile.follow_speed)
+            if velocity == (0, 0, 0) or time.monotonic() - last_command_at >= 0.35:
+                try:
+                    if velocity == (0, 0, 0):
+                        if last_velocity is not None:
+                            if not self.perform_auto_ptz(stop=True):
+                                last_velocity = None
+                                continue
+                        self.update_state(follow_state="Ziel im roten Bereich", follow_error="")
+                    else:
+                        if not self.perform_auto_ptz(
+                            pan=velocity[0],
+                            tilt=velocity[1],
+                            zoom=velocity[2],
+                        ):
+                            last_velocity = None
+                            continue
+                        self.update_state(
+                            follow_state="Folgt dem ausgewählten Ziel",
+                            follow_error="",
+                        )
+                    last_velocity = velocity
+                    last_command_at = time.monotonic()
+                except Exception as exc:
+                    LOGGER.exception("Auto-Follow konnte PTZ nicht steuern")
+                    self.update_state(
+                        follow_enabled=False,
+                        follow_state="Auto-Follow gestoppt",
+                        follow_error=str(exc),
+                    )
+                    last_velocity = None
+            self.stop_event.wait(0.2)
+
+
+class DirectorRuntime:
+    head_pose_sample_interval = 0.25
+
+    def __init__(self):
+        self.settings = DirectorSettings()
+        self.settings_lock = threading.RLock()
+        self.status = {
+            "connected": False,
+            "error": "Director aus",
+            "active_input_title": "",
+            "active_mode": "",
+            "active_camera_name": "",
+            "candidate_camera_name": "",
+            "candidate_score": None,
+            "last_switch_at": 0.0,
+            "last_switch_camera": "",
+            "switch_count": 0,
+        }
+        self.status_lock = threading.Lock()
+        self.decision = DirectorDecisionEngine()
+        self.decision_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def configure(self, settings):
+        settings = DirectorSettings.model_validate(settings)
+        with self.settings_lock:
+            self.settings = settings
+            if settings.enabled and (
+                self.thread is None or not self.thread.is_alive()
+            ):
+                self.stop_event.clear()
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
+        if not settings.enabled:
+            with self.decision_lock:
+                self.decision.reset()
+            self.update_status(
+                connected=False,
+                error="Director aus",
+                active_input_title="",
+                active_mode="",
+                active_camera_name="",
+                candidate_camera_name="",
+                candidate_score=None,
+            )
+        else:
+            self.update_status(enabled=True, error="vMix wird verbunden …")
+
+    def is_enabled(self):
+        with self.settings_lock:
+            return self.settings.enabled and vault_unlocked
+
+    def get_settings(self):
+        with self.settings_lock:
+            return self.settings.model_copy(deep=True)
+
+    def update_status(self, **changes):
+        with self.status_lock:
+            self.status.update(changes)
+
+    def snapshot(self):
+        with self.status_lock:
+            status = self.status.copy()
+        status.update(self.get_settings().model_dump())
+        status["head_pose_sample_interval_ms"] = round(
+            self.head_pose_sample_interval * 1000
+        )
+        return status
+
+    def stop(self):
+        self.stop_event.set()
+        thread = self.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3)
+        self.thread = None
+
+    @staticmethod
+    def score_camera(runtime, now):
+        profile = runtime.get_profile()
+        with runtime.state_lock:
+            connected = runtime.state.connected
+            width = runtime.state.width
+            height = runtime.state.height
+            detection_at = runtime.state.detection_last_at
+            pose_at = runtime.state.head_pose_last_at
+            frontalness = runtime.state.head_pose_score
+            targets = [target.copy() for target in runtime.state.targets]
+        if (
+            not connected
+            or width <= 0
+            or height <= 0
+            or not targets
+            or now - detection_at > 1.5
+            or now - pose_at > 1.0
+            or frontalness < 0.1
+        ):
+            return None
+
+        with runtime.follow_lock:
+            selected_target_id = runtime.selected_target_id
+        target = next(
+            (item for item in targets if item["id"] == selected_target_id),
+            None,
+        )
+        if target is None:
+            target = max(targets, key=lambda item: item["w"] * item["h"])
+
+        zone = profile.zone
+        center_x = (target["x"] + target["w"] / 2) / width
+        center_y = (target["y"] + target["h"] / 2) / height
+        zone_center_x = (zone.left + zone.right) / 2
+        zone_center_y = (zone.top + zone.bottom) / 2
+        delta_x = (center_x - zone_center_x) / max((zone.right - zone.left) / 2, 0.05)
+        delta_y = (center_y - zone_center_y) / max((zone.bottom - zone.top) / 2, 0.05)
+        centeredness = max(0.0, 1.0 - min(1.0, (delta_x**2 + delta_y**2) ** 0.5 / 2**0.5))
+        area = target["w"] * target["h"] / (width * height)
+        ideal_area = {
+            "full_body": 0.08,
+            "upper_body": 0.18,
+            "face": 0.035,
+        }[profile.tracking_mode]
+        framing = min(1.0, area / ideal_area)
+        freshness = max(0.0, 1.0 - (now - pose_at))
+        return (0.7 * frontalness + 0.2 * centeredness + 0.1 * framing) * freshness
+
+    @staticmethod
+    def mapping_for(active_input_key, profiles):
+        for profile in profiles:
+            if profile.vmix_fullscreen_input == active_input_key and active_input_key:
+                return profile, "fullscreen"
+            if profile.vmix_presentation_input == active_input_key and active_input_key:
+                return profile, "presentation"
+        return None, ""
+
+    def sample_head_pose(self, runtimes, now):
+        for runtime in runtimes:
+            frame, frame_at = runtime.get_director_frame()
+            if frame is None or now - frame_at > 0.75:
+                runtime.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=0.0,
+                    head_pose_error="Kein aktuelles Kamerabild",
+                )
+                continue
+            target_bounds = runtime.get_director_target_bounds()
+            if target_bounds is None:
+                runtime.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=time.time(),
+                    head_pose_error="Keine Person erkannt",
+                )
+                continue
+            try:
+                score = detect_head_pose_score(frame, target_bounds)
+            except Exception as exc:
+                LOGGER.exception(
+                    "Kopfpose konnte nicht bewertet werden: Kamera %s",
+                    runtime.get_profile().name,
+                )
+                runtime.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=0.0,
+                    head_pose_error=str(exc),
+                )
+                return False
+            runtime.update_state(
+                head_pose_score=score,
+                head_pose_last_at=time.time(),
+                head_pose_error="",
+            )
+        return True
+
+    def run(self):
+        next_head_pose_at = 0.0
+        while not self.stop_event.is_set():
+            settings = self.get_settings()
+            if not settings.enabled or not vault_unlocked:
+                self.stop_event.wait(0.2)
+                continue
+            try:
+                vmix_state = fetch_vmix_status(settings)
+            except RuntimeError as exc:
+                self.update_status(
+                    connected=False,
+                    error=str(exc),
+                    active_input_title="",
+                    active_mode="",
+                    active_camera_name="",
+                    candidate_camera_name="",
+                    candidate_score=None,
+                )
+                self.stop_event.wait(0.5)
+                continue
+
+            profiles = camera_profiles()
+            with camera_runtimes_lock:
+                runtimes = tuple(camera_runtimes.values())
+            active_profile, mode = self.mapping_for(
+                vmix_state.active_input_key,
+                profiles,
+            )
+            now = time.monotonic()
+            if active_profile is None:
+                for runtime in runtimes:
+                    runtime.update_state(
+                        head_pose_score=0.0,
+                        head_pose_last_at=0.0,
+                        head_pose_error="",
+                    )
+            elif now >= next_head_pose_at:
+                if not self.sample_head_pose(runtimes, now):
+                    next_head_pose_at = time.monotonic() + 5.0
+                else:
+                    next_head_pose_at = time.monotonic() + self.head_pose_sample_interval
+
+            scores = {
+                runtime.get_profile().id: score
+                for runtime in runtimes
+                if (score := self.score_camera(runtime, time.time())) is not None
+            }
+            input_keys = {item.key for item in vmix_state.inputs}
+            with self.decision_lock:
+                decision = self.decision.choose(
+                    vmix_state.active_input_key,
+                    profiles,
+                    scores,
+                    now=time.monotonic(),
+                    dwell_ms=settings.switch_dwell_ms,
+                    available_input_keys=input_keys,
+                )
+                candidate_id = (
+                    self.decision.candidate[0]
+                    if self.decision.candidate is not None
+                    else None
+                )
+            names_by_id = {profile.id: profile.name for profile in profiles}
+            self.update_status(
+                enabled=True,
+                connected=True,
+                error=(
+                    "Aktiver PGM-Input ist keiner Kamera zugeordnet"
+                    if active_profile is None
+                    else ""
+                ),
+                active_input_title=vmix_state.active_input_title,
+                active_mode=mode,
+                active_camera_name=active_profile.name if active_profile else "",
+                candidate_camera_name=names_by_id.get(candidate_id, ""),
+                candidate_score=scores.get(candidate_id),
+            )
+            if decision is not None:
+                with self.settings_lock:
+                    if self.settings.enabled and vault_unlocked:
+                        try:
+                            cut_vmix_input(self.settings, decision.input_key)
+                        except RuntimeError as exc:
+                            self.update_status(error=str(exc))
+                        else:
+                            status = self.snapshot()
+                            self.update_status(
+                                last_switch_at=time.time(),
+                                last_switch_camera=names_by_id.get(
+                                    decision.camera_id,
+                                    decision.camera_id,
+                                ),
+                                switch_count=status["switch_count"] + 1,
+                            )
+            self.stop_event.wait(0.1)
+
+
+director_runtime = DirectorRuntime()
+
+
+def sync_camera_runtimes():
+    profiles = VaultSettings.model_validate(vault_data).cameras if vault_unlocked else []
+    director_settings = (
+        VaultSettings.model_validate(vault_data).director
+        if vault_unlocked
+        else DirectorSettings()
+    )
+    director_runtime.configure(director_settings)
+    desired = {profile.id: profile for profile in profiles}
+    to_stop = []
+    to_start = []
+    with camera_runtimes_lock:
+        for camera_id in tuple(camera_runtimes):
+            if camera_id not in desired:
+                to_stop.append(camera_runtimes.pop(camera_id))
+        for camera_id, profile in desired.items():
+            runtime = camera_runtimes.get(camera_id)
+            if runtime is None:
+                runtime = CameraRuntime(profile)
+                camera_runtimes[camera_id] = runtime
+                to_start.append(runtime)
+            else:
+                runtime.update_profile(profile)
+    for runtime in to_stop:
+        runtime.stop()
+    for runtime in to_start:
+        runtime.start()
+
+
+def stop_camera_runtimes():
+    with camera_runtimes_lock:
+        runtimes = tuple(camera_runtimes.values())
+        camera_runtimes.clear()
+    for runtime in runtimes:
+        runtime.stop()
+
+
+def get_camera_runtime(camera_id):
+    with camera_runtimes_lock:
+        runtime = camera_runtimes.get(camera_id)
+    if runtime is None:
+        raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+    return runtime
+
+
 def capture_loop():
     global capture, latest_frame
     reconnect_at = 0
@@ -1057,6 +2614,9 @@ def capture_loop():
     previous_detection_at = 0
 
     while not stop_capture.is_set():
+        if vault_unlocked and vault_data.get("cameras"):
+            time.sleep(0.5)
+            continue
         if not vault_unlocked:
             time.sleep(0.5)
             continue
@@ -1156,6 +2716,9 @@ def capture_loop():
 
 def ptz_keepalive_loop():
     while not stop_capture.is_set():
+        if vault_unlocked and vault_data.get("cameras"):
+            time.sleep(0.5)
+            continue
         if vault_unlocked and onvif_host:
             try:
                 camera = ptz_connect()
@@ -1197,6 +2760,9 @@ def auto_follow_loop():
     preset_returned = False
 
     while not stop_capture.is_set():
+        if vault_unlocked and vault_data.get("cameras"):
+            time.sleep(0.5)
+            continue
         with state_lock:
             enabled = state.follow_enabled
             connected = state.connected
@@ -1302,6 +2868,8 @@ async def startup():
 async def shutdown():
     global capture
     stop_capture.set()
+    director_runtime.stop()
+    stop_camera_runtimes()
     if vault_unlocked and onvif_host:
         try:
             with motion_lock:
@@ -1405,10 +2973,10 @@ async def set_config(config: CameraConfig):
     return {"ok": True}
 
 
-def ptz_connect():
+def create_ptz_connection(profile):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
-    if not onvif_host:
+    if not profile.onvif_host:
         raise HTTPException(status_code=400, detail="ONVIF is not configured")
     try:
         from onvif import ONVIFCamera
@@ -1418,8 +2986,21 @@ def ptz_connect():
             detail="ONVIF support is not installed",
         ) from exc
 
-    host = onvif_host.replace("http://", "").replace("https://", "").rstrip("/")
-    return ONVIFCamera(host, onvif_port, onvif_username, onvif_password)
+    host = profile.onvif_host.replace("http://", "").replace("https://", "").rstrip("/")
+    return ONVIFCamera(host, profile.onvif_port, profile.onvif_username, profile.onvif_password)
+
+
+def ptz_connect():
+    return create_ptz_connection(
+        CameraProfile(
+            id="legacy",
+            name="Legacy",
+            onvif_host=onvif_host,
+            onvif_port=onvif_port,
+            onvif_username=onvif_username,
+            onvif_password=onvif_password,
+        )
+    )
 
 
 def ptz_context():
