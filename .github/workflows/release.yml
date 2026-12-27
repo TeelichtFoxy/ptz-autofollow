@@ -32,6 +32,9 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Build application
         run: python -m PyInstaller --clean --noconfirm ptz_autofollow.spec
+      - name: Verify ONVIF WSDL bundle
+        run: |
+          python -c "import sys; from pathlib import Path; root = Path('dist/PTZ RTSP Autofollow.app/Contents/Resources') if sys.platform == 'darwin' else Path('dist/PTZ RTSP Autofollow/_internal'); missing = [name for name in ('devicemgmt.wsdl', 'ptz.wsdl') if not (root / 'wsdl' / name).is_file()]; assert not missing, 'missing ONVIF WSDL files: ' + ', '.join(missing)"
       - name: Create Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

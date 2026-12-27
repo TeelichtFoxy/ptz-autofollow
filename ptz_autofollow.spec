@@ -8,6 +8,7 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 project_root = Path(SPECPATH)
 onvif_datas, onvif_binaries, onvif_hiddenimports = collect_all("onvif")
+wsdl_datas = collect_data_files("wsdl")
 uvicorn_datas, uvicorn_binaries, uvicorn_hiddenimports = collect_all("uvicorn")
 certifi_datas = collect_data_files("certifi")
 
@@ -19,6 +20,7 @@ analysis = Analysis(
         (str(project_root / "static"), "static"),
         *certifi_datas,
         *onvif_datas,
+        *wsdl_datas,
         *uvicorn_datas,
     ],
     hiddenimports=onvif_hiddenimports + uvicorn_hiddenimports,

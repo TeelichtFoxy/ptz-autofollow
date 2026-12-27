@@ -3012,6 +3012,14 @@ def create_ptz_connection(profile):
         ) from exc
 
     host = profile.onvif_host.replace("http://", "").replace("https://", "").rstrip("/")
+    if getattr(sys, "frozen", False):
+        return ONVIFCamera(
+            host,
+            profile.onvif_port,
+            profile.onvif_username,
+            profile.onvif_password,
+            wsdl_dir=str(resource_path("wsdl")),
+        )
     return ONVIFCamera(host, profile.onvif_port, profile.onvif_username, profile.onvif_password)
 
 
