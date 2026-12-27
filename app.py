@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Literal
 import certifi
 import cv2
 import numpy as np
+import onnxruntime as ort
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -34,6 +36,10 @@ from director import (
     fetch_vmix_status,
 )
 
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "fflags;nobuffer|flags;low_delay|max_delay;100000",
+)
 
 PORT = int(os.getenv("PORT", "8765"))
 LOGGER = logging.getLogger("uvicorn.error")
@@ -58,6 +64,10 @@ else:
 VAULT_PATH = CONFIG_ROOT / "ptz-rtsp-autofollow" / "vault.json"
 VAULT_ITERATIONS = 600_000
 DEFAULT_PERSON_MODEL_ID = "yolo11n"
+PREVIEW_INTERVAL_SECONDS = 1 / 20
+RTSP_OPEN_TIMEOUT_MS = 5_000
+RTSP_READ_TIMEOUT_MS = 5_000
+NATIVE_DESKTOP = os.getenv("PTZ_NATIVE_DESKTOP") == "1"
 FACE_MODEL_ID = "yunet_face"
 MAX_CAMERAS = 8
 MODEL_CATALOG = {
@@ -165,6 +175,15 @@ class FollowSettings(BaseModel):
     preset_token: str | None = None
 
 
+class CameraFollowSettings(BaseModel):
+    speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    lost_target_action: Literal["hold", "preset"] = "preset"
+    lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
+    preset_token: str | None = None
+    target_frame_height: float | None = Field(default=None, ge=0.2, le=0.96)
+    center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
+
+
 class CameraProfile(BaseModel):
     id: str
     name: str = Field(min_length=1, max_length=64)
@@ -179,6 +198,8 @@ class CameraProfile(BaseModel):
     vmix_fullscreen_input: str = Field(default="", max_length=128)
     vmix_presentation_input: str = Field(default="", max_length=128)
     zone: Zone = Field(default_factory=Zone)
+    target_frame_height: float = Field(default=0.82, ge=0.2, le=0.96)
+    center_tolerance_px: int = Field(default=150, ge=10, le=200)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
@@ -198,6 +219,8 @@ class CameraProfileInput(BaseModel):
     vmix_fullscreen_input: str = Field(default="", max_length=128)
     vmix_presentation_input: str = Field(default="", max_length=128)
     zone: Zone = Field(default_factory=Zone)
+    target_frame_height: float | None = Field(default=None, ge=0.2, le=0.96)
+    center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
@@ -226,6 +249,7 @@ class VaultSettings(BaseModel):
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
+    inference_device: str = Field(default="cpu", min_length=3, max_length=64)
     legacy_imported: bool = False
     cameras: list[CameraProfile] = Field(default_factory=list, max_length=MAX_CAMERAS)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
@@ -255,6 +279,10 @@ class VaultSettings(BaseModel):
                 )
             ]
         return self
+
+
+class InferenceSettings(BaseModel):
+    device: str = Field(default="cpu", min_length=3, max_length=64)
 
 
 class BrowserCameraSettings(BaseModel):
@@ -374,7 +402,10 @@ vault_data = VaultSettings(
 ).model_dump()
 person_net = None
 person_net_id = None
+person_net_device = None
 face_detector = None
+face_detector_device = None
+inference_device = "cpu"
 model_lock = threading.Lock()
 ptz_cache = None
 ptz_cache_key = None
@@ -480,7 +511,7 @@ def apply_vault_settings(settings, key=None, salt=None):
     global rtsp_url, onvif_host, onvif_port, onvif_username, onvif_password
     global tracking_mode, detection_interval_ms, person_model_id, follow_zone, follow_speed
     global lost_target_action, lost_target_delay_seconds, fallback_preset_token
-    global selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
+    global inference_device, selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
     validated = VaultSettings.model_validate(settings)
     with vault_lock:
         if key is not None:
@@ -503,6 +534,7 @@ def apply_vault_settings(settings, key=None, salt=None):
     lost_target_action = validated.lost_target_action
     lost_target_delay_seconds = validated.lost_target_delay_seconds
     fallback_preset_token = validated.preset_token
+    inference_device = validated.inference_device
     with follow_lock:
         selected_target_id = None
     with vault_lock:
@@ -530,7 +562,7 @@ def clear_unlocked_settings():
     global rtsp_url, onvif_host, onvif_port, onvif_username, onvif_password
     global tracking_mode, detection_interval_ms, person_model_id, follow_zone, follow_speed
     global lost_target_action, lost_target_delay_seconds, fallback_preset_token
-    global selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
+    global inference_device, selected_target_id, vault_key, vault_salt, vault_data, vault_unlocked
     global capture, latest_frame, ptz_cache, ptz_cache_key
     director_runtime.configure(DirectorSettings())
     stop_camera_runtimes()
@@ -570,6 +602,7 @@ def clear_unlocked_settings():
     tracking_mode = "full_body"
     detection_interval_ms = 500
     person_model_id = DEFAULT_PERSON_MODEL_ID
+    inference_device = "cpu"
     with vault_lock:
         vault_key = None
         vault_salt = None
@@ -781,6 +814,8 @@ async def list_cameras():
                 "vmix_fullscreen_input": profile.vmix_fullscreen_input,
                 "vmix_presentation_input": profile.vmix_presentation_input,
                 "zone": profile.zone.model_dump(),
+                "target_frame_height": profile.target_frame_height,
+                "center_tolerance_px": profile.center_tolerance_px,
                 "follow_speed": profile.follow_speed,
                 "lost_target_action": profile.lost_target_action,
                 "lost_target_delay_seconds": profile.lost_target_delay_seconds,
@@ -839,7 +874,7 @@ async def create_camera(config: CameraProfileInput):
     profile = CameraProfile(
         id=uuid.uuid4().hex,
         **{
-            **config.model_dump(),
+            **config.model_dump(exclude_none=True),
             "name": config.name.strip(),
             "rtsp_url": config.rtsp_url.strip(),
             "onvif_host": config.onvif_host.strip(),
@@ -873,7 +908,7 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
         if current is None:
             raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
         ensure_unique_camera_name(config.name, profiles, exclude_id=camera_id)
-        values = config.model_dump()
+        values = config.model_dump(exclude_none=True)
         values.update(
             id=camera_id,
             name=config.name.strip(),
@@ -881,6 +916,16 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
             onvif_host=config.onvif_host.strip(),
             onvif_username=config.onvif_username.strip(),
             onvif_password=config.onvif_password or current.onvif_password,
+            target_frame_height=(
+                config.target_frame_height
+                if config.target_frame_height is not None
+                else current.target_frame_height
+            ),
+            center_tolerance_px=(
+                config.center_tolerance_px
+                if config.center_tolerance_px is not None
+                else current.center_tolerance_px
+            ),
         )
         updated = CameraProfile.model_validate(values)
         result = [updated if profile.id == camera_id else profile for profile in profiles]
@@ -974,7 +1019,7 @@ async def select_camera_target(camera_id: str, selection: TargetSelection):
 
 
 @app.post("/api/cameras/{camera_id}/follow/config")
-async def configure_camera_follow(camera_id: str, settings: FollowSettings):
+async def configure_camera_follow(camera_id: str, settings: CameraFollowSettings):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     def update_follow_settings(profiles):
@@ -983,7 +1028,16 @@ async def configure_camera_follow(camera_id: str, settings: FollowSettings):
             raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
         updated = current.model_copy(
             update={
-                "zone": settings.zone,
+                "target_frame_height": (
+                    settings.target_frame_height
+                    if settings.target_frame_height is not None
+                    else current.target_frame_height
+                ),
+                "center_tolerance_px": (
+                    settings.center_tolerance_px
+                    if settings.center_tolerance_px is not None
+                    else current.center_tolerance_px
+                ),
                 "follow_speed": settings.speed,
                 "lost_target_action": settings.lost_target_action,
                 "lost_target_delay_seconds": settings.lost_target_delay_seconds,
@@ -1121,7 +1175,7 @@ async def camera_video_stream(camera_id: str):
                     + frame
                     + b"\r\n"
                 )
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(PREVIEW_INTERVAL_SECONDS)
 
     return StreamingResponse(
         generate(),
@@ -1150,6 +1204,39 @@ async def list_models():
             for model_id, is_installed in zip(model_ids, installed)
         ]
     }
+
+
+@app.get("/api/inference")
+async def get_inference_settings():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    devices = available_inference_devices()
+    return {
+        "devices": devices,
+        "selected_device": inference_device,
+        "selected_available": any(
+            device["id"] == inference_device for device in devices
+        ),
+    }
+
+
+@app.put("/api/inference")
+async def update_inference_settings(settings: InferenceSettings):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    devices = available_inference_devices()
+    if not any(device["id"] == settings.device for device in devices):
+        raise HTTPException(
+            status_code=422,
+            detail="Das ausgewählte Inferenzgerät ist auf diesem System nicht verfügbar",
+        )
+    with inference_lock:
+        with vault_lock:
+            saved_settings = vault_data.copy()
+            saved_settings["inference_device"] = settings.device
+            saved = persist_vault_settings(saved_settings)
+            apply_vault_settings(saved)
+    return await get_inference_settings()
 
 
 @app.post("/api/models/{model_id}/download")
@@ -1329,14 +1416,149 @@ def create_face_detector():
         0.8,
         0.3,
         5000,
+        cv2.dnn.DNN_BACKEND_OPENCV,
+        cv2.dnn.DNN_TARGET_CPU,
     )
 
 
+def available_inference_devices():
+    devices = [{"id": "cpu", "name": "CPU"}]
+    providers = set(ort.get_available_providers())
+    if "CoreMLExecutionProvider" in providers:
+        devices.extend(
+            [
+                {"id": "coreml:gpu", "name": "Apple GPU · Core ML"},
+                {"id": "coreml:ane", "name": "Neural Engine · Core ML"},
+                {"id": "coreml:auto", "name": "Core ML · automatisch"},
+            ]
+        )
+    if "CUDAExecutionProvider" in providers:
+        names = []
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=2,
+            )
+            if result.returncode == 0:
+                names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if not names:
+            names = ["0,NVIDIA GPU"]
+        for fallback_index, entry in enumerate(names):
+            index_text, _, name = entry.partition(",")
+            index = index_text.strip() if index_text.strip().isdigit() else str(fallback_index)
+            label = name.strip() or f"Gerät {index}"
+            devices.append(
+                {"id": f"cuda:{index}", "name": f"NVIDIA · {label}"}
+            )
+    if "DmlExecutionProvider" in providers:
+        devices.append(
+            {"id": "directml:0", "name": "DirectML · Standardadapter (0)"}
+        )
+    if "OpenVINOExecutionProvider" in providers:
+        devices.append(
+            {"id": "openvino:gpu", "name": "OpenVINO · GPU"}
+        )
+    return devices
+
+
+def ensure_inference_device_available(device_id):
+    if not any(
+        device["id"] == device_id for device in available_inference_devices()
+    ):
+        raise ValueError(
+            f"Das ausgewählte Inferenzgerät ist auf diesem System nicht verfügbar: {device_id}"
+        )
+
+
+def providers_for_device(device_id):
+    if device_id == "cpu":
+        return [("CPUExecutionProvider", {})]
+    if device_id.startswith("coreml:"):
+        compute_unit = {
+            "coreml:gpu": "CPUAndGPU",
+            "coreml:ane": "CPUAndNeuralEngine",
+            "coreml:auto": "ALL",
+        }.get(device_id)
+        if compute_unit is None:
+            raise ValueError(f"Unbekanntes Core-ML-Gerät: {device_id}")
+        return [
+            ("CoreMLExecutionProvider", {"MLComputeUnits": compute_unit}),
+            "CPUExecutionProvider",
+        ]
+    backend, separator, device_index = device_id.partition(":")
+    if backend == "cuda" and separator and device_index.isdigit():
+        return [
+            ("CUDAExecutionProvider", {"device_id": device_index}),
+            "CPUExecutionProvider",
+        ]
+    if backend == "directml" and separator and device_index.isdigit():
+        return [
+            ("DmlExecutionProvider", {"device_id": device_index}),
+            "CPUExecutionProvider",
+        ]
+    if device_id == "openvino:gpu":
+        return [
+            ("OpenVINOExecutionProvider", {"device_type": "GPU"}),
+            "CPUExecutionProvider",
+        ]
+    raise ValueError(f"Unbekanntes Inferenzgerät: {device_id}")
+
+
+class OnnxRuntimeNet:
+    def __init__(self, model_path, device_id):
+        self.input = None
+        selected_providers = providers_for_device(device_id)
+        session_options = ort.SessionOptions()
+        if device_id.startswith("directml:"):
+            session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            session_options.enable_mem_pattern = False
+        self.session = ort.InferenceSession(
+            str(model_path),
+            sess_options=session_options,
+            providers=selected_providers,
+        )
+        expected_provider = selected_providers[0]
+        expected_name = (
+            expected_provider[0]
+            if isinstance(expected_provider, tuple)
+            else expected_provider
+        )
+        if expected_name not in self.session.get_providers():
+            raise RuntimeError(
+                f"ONNX Runtime konnte {expected_name} nicht aktivieren"
+            )
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_names = [output.name for output in self.session.get_outputs()]
+
+    def setInput(self, input_tensor):
+        self.input = input_tensor
+
+    def forward(self, output_names=None):
+        if self.input is None:
+            raise RuntimeError("Inferenz-Eingabe wurde nicht gesetzt")
+        outputs = self.session.run(
+            output_names,
+            {self.input_name: self.input},
+        )
+        if output_names is not None:
+            return outputs
+        return outputs[0] if len(outputs) == 1 else outputs
+
+    def getUnconnectedOutLayersNames(self):
+        return self.output_names
+
+
 def ensure_face_detector():
-    global face_detector
+    global face_detector, face_detector_device
     with model_lock:
         if face_detector is None:
             face_detector = create_face_detector()
+            face_detector_device = "cpu"
         return face_detector
 
 
@@ -1369,22 +1591,28 @@ def detect_head_pose_score(frame, target_bounds=None):
 
 
 def ensure_detector_models(mode, selected_person_model_id):
-    global person_net, person_net_id, face_detector
+    global person_net, person_net_id, person_net_device
+    global face_detector, face_detector_device
     with model_lock:
         if mode in ("full_body", "upper_body") and (
-            person_net is None or person_net_id != selected_person_model_id
+            person_net is None
+            or person_net_id != selected_person_model_id
+            or person_net_device != inference_device
         ):
+            ensure_inference_device_available(inference_device)
             model = MODEL_CATALOG.get(selected_person_model_id)
             if model is None or model["target"] != "person":
                 raise ValueError(f"Unbekanntes Personenmodell: {selected_person_model_id}")
             update_state(detection_error=f"{model['name']} wird geladen …")
             model_path = load_model_file(selected_person_model_id)
-            loaded_net = cv2.dnn.readNetFromONNX(str(model_path))
+            loaded_net = OnnxRuntimeNet(model_path, inference_device)
             person_net = loaded_net
             person_net_id = selected_person_model_id
+            person_net_device = inference_device
         if mode == "face" and face_detector is None:
             update_state(detection_error="Gesichtsmodell wird geladen …")
             face_detector = create_face_detector()
+            face_detector_device = "cpu"
         update_state(detection_error="")
 
 
@@ -1499,7 +1727,7 @@ def open_capture(url):
         return None
 
     try:
-        new_capture = cv2.VideoCapture(url)
+        new_capture = create_rtsp_capture(url)
     except cv2.error as exc:
         LOGGER.exception("RTSP-Verbindung konnte nicht geöffnet werden")
         update_state(connected=False, error=str(exc))
@@ -1518,6 +1746,24 @@ def open_capture(url):
         error="",
     )
     return new_capture
+
+
+def create_rtsp_capture(url):
+    params = [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+        RTSP_OPEN_TIMEOUT_MS,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+        RTSP_READ_TIMEOUT_MS,
+    ]
+    try:
+        return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
+    except cv2.error:
+        LOGGER.warning(
+            "FFmpeg-RTSP-Timeouts konnten nicht gesetzt werden; "
+            "verwende die Standard-Capture-Konfiguration",
+            exc_info=True,
+        )
+        return cv2.VideoCapture(url)
 
 
 def detect_targets(frame, mode, selected_person_model_id=None):
@@ -1657,13 +1903,127 @@ def follow_velocity(target, width, height, zone, speed):
     y1 = target["y"] / max(height, 1)
     x2 = (target["x"] + target["w"]) / max(width, 1)
     y2 = (target["y"] + target["h"]) / max(height, 1)
-    pan = -speed if x1 < zone["left"] else speed if x2 > zone["right"] else 0
-    tilt = speed if y1 < zone["top"] else -speed if y2 > zone["bottom"] else 0
+    target_center_x = (target["x"] + target["w"] / 2) / max(width, 1)
+    target_center_y = (target["y"] + target["h"] / 2) / max(height, 1)
+    pan = (
+        -speed if target_center_x < zone["left"]
+        else speed if target_center_x > zone["right"]
+        else 0
+    )
+    tilt = (
+        speed if target_center_y < zone["top"]
+        else -speed if target_center_y > zone["bottom"]
+        else 0
+    )
     zoom = -min(speed, 0.15) if (
         x2 - x1 > zone["right"] - zone["left"]
         or y2 - y1 > zone["bottom"] - zone["top"]
     ) else 0
     return pan, tilt, zoom
+
+
+def camera_follow_velocity(
+    target,
+    width,
+    height,
+    target_frame_height,
+    speed,
+    center_tolerance_px=150,
+):
+    image_width = max(width, 1)
+    image_height = max(height, 1)
+    target_center_x = target["x"] + target["w"] / 2
+    target_center_y = target["y"] + target["h"] / 2
+    tolerance = center_tolerance_px / 2
+    pan = (
+        -speed if target_center_x < image_width / 2 - tolerance
+        else speed if target_center_x > image_width / 2 + tolerance
+        else 0
+    )
+    tilt = (
+        speed if target_center_y < image_height / 2 - tolerance
+        else -speed if target_center_y > image_height / 2 + tolerance
+        else 0
+    )
+
+    desired_height = target_frame_height * image_height
+    desired_width = desired_height / 2
+    size_ratio = max(
+        target["w"] / max(desired_width, 1),
+        target["h"] / max(desired_height, 1),
+    )
+    zoom = (
+        -min(speed, 0.15) if size_ratio > 1.1
+        else min(speed, 0.15) if size_ratio < 0.9
+        else 0
+    )
+    return pan, tilt, zoom
+
+
+class LatestFrameCapture:
+    def __init__(self, capture):
+        self.capture = capture
+        self.condition = threading.Condition()
+        self.stop_event = threading.Event()
+        self.latest_frame = None
+        self.latest_received_at = 0.0
+        self.sequence = 0
+        self.consumed_sequence = 0
+        self.failed = False
+        self.release_lock = threading.Lock()
+        self.thread = threading.Thread(target=self.read_loop, daemon=True)
+        self.thread.start()
+
+    def read_loop(self):
+        try:
+            while not self.stop_event.is_set():
+                ok, frame = self.capture.read()
+                if not ok:
+                    break
+                received_at = time.monotonic()
+                with self.condition:
+                    self.latest_frame = frame
+                    self.latest_received_at = received_at
+                    self.sequence += 1
+                    self.condition.notify_all()
+        except cv2.error:
+            LOGGER.exception("Fehler beim Lesen des RTSP-Streams")
+        finally:
+            with self.condition:
+                self.failed = True
+                self.condition.notify_all()
+
+    def read(self):
+        ok, frame, _ = self.read_with_timestamp()
+        return ok, frame
+
+    def read_with_timestamp(self):
+        with self.condition:
+            self.condition.wait_for(
+                lambda: (
+                    self.sequence != self.consumed_sequence
+                    or self.failed
+                    or self.stop_event.is_set()
+                ),
+                timeout=RTSP_READ_TIMEOUT_MS / 1000 + 1,
+            )
+            if self.sequence == self.consumed_sequence:
+                return False, None, 0.0
+            self.consumed_sequence = self.sequence
+            return True, self.latest_frame, self.latest_received_at
+
+    def isOpened(self):
+        return not self.stop_event.is_set() and self.capture.isOpened()
+
+    def release(self):
+        with self.release_lock:
+            if not self.stop_event.is_set():
+                self.stop_event.set()
+                self.capture.release()
+                with self.condition:
+                    self.condition.notify_all()
+        if self.thread is not threading.current_thread():
+            self.thread.join(timeout=1)
 
 
 class CameraRuntime:
@@ -1676,6 +2036,8 @@ class CameraRuntime:
         self.capture_lock = threading.Lock()
         self.frame = None
         self.frame_lock = threading.Lock()
+        self.native_preview_frame = None
+        self.native_preview_received_at = 0.0
         self.director_frame = None
         self.director_frame_at = 0.0
         self.director_frame_lock = threading.Lock()
@@ -1729,6 +2091,10 @@ class CameraRuntime:
                 if self.capture is not None:
                     self.capture.release()
                     self.capture = None
+            with self.frame_lock:
+                self.frame = None
+                self.native_preview_frame = None
+                self.native_preview_received_at = 0.0
             with self.state_lock:
                 self.state.connected = False
                 self.state.error = ""
@@ -1797,6 +2163,8 @@ class CameraRuntime:
             self.director_frame_at = 0.0
         with self.frame_lock:
             self.frame = None
+            self.native_preview_frame = None
+            self.native_preview_received_at = 0.0
         for thread in self.threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=2)
@@ -1819,6 +2187,8 @@ class CameraRuntime:
             "detection_interval_ms": profile.detection_interval_ms,
             "person_model_id": profile.person_model_id,
             "zone": profile.zone.model_dump(),
+            "target_frame_height": profile.target_frame_height,
+            "center_tolerance_px": profile.center_tolerance_px,
             "follow_speed": profile.follow_speed,
             "lost_target_action": profile.lost_target_action,
             "lost_target_delay_seconds": profile.lost_target_delay_seconds,
@@ -1831,6 +2201,10 @@ class CameraRuntime:
     def get_director_frame(self):
         with self.director_frame_lock:
             return self.director_frame, self.director_frame_at
+
+    def get_native_preview(self):
+        with self.frame_lock:
+            return self.native_preview_frame, self.native_preview_received_at
 
     def get_director_target_bounds(self):
         profile = self.get_profile()
@@ -1892,7 +2266,7 @@ class CameraRuntime:
             self.update_state(connected=False, error="RTSP-URL nicht konfiguriert")
             return None
         try:
-            new_capture = cv2.VideoCapture(url)
+            new_capture = create_rtsp_capture(url)
         except cv2.error as exc:
             LOGGER.exception("RTSP-Verbindung konnte nicht geöffnet werden")
             self.update_state(connected=False, error=str(exc))
@@ -1909,7 +2283,7 @@ class CameraRuntime:
             fps=float(new_capture.get(cv2.CAP_PROP_FPS) or 0),
             error="",
         )
-        return new_capture
+        return LatestFrameCapture(new_capture)
 
     def update_state(self, **changes):
         with self.state_lock:
@@ -1957,7 +2331,7 @@ class CameraRuntime:
                     reconnect_at = now + 3
                 time.sleep(0.1)
                 continue
-            ok, frame = current_capture.read()
+            ok, frame, frame_received_at = current_capture.read_with_timestamp()
             if not ok:
                 self.update_state(
                     connected=False,
@@ -1968,6 +2342,10 @@ class CameraRuntime:
                     detection_cycle_ms=0,
                     detection_last_at=0,
                 )
+                with self.frame_lock:
+                    self.frame = None
+                    self.native_preview_frame = None
+                    self.native_preview_received_at = 0.0
                 with self.track_lock:
                     self.tracks.clear()
                 previous_detection_at = 0
@@ -1995,7 +2373,7 @@ class CameraRuntime:
                     with self.director_frame_lock:
                         self.director_frame = director_frame
                         self.director_frame_at = now
-                    next_director_frame_at = now + 0.1
+                    next_director_frame_at = now + PREVIEW_INTERVAL_SECONDS
             elif self.director_frame is not None:
                 with self.director_frame_lock:
                     self.director_frame = None
@@ -2045,7 +2423,7 @@ class CameraRuntime:
             mode_label = {
                 "full_body": "Ganzkörper",
                 "upper_body": "Oberkörper",
-                "face": "Gesicht",
+                "face": "Kopf",
             }[profile.tracking_mode]
             for target in targets_to_draw:
                 x, y, w, h = target["x"], target["y"], target["w"], target["h"]
@@ -2074,17 +2452,20 @@ class CameraRuntime:
                         ),
                         interpolation=cv2.INTER_AREA,
                     )
-                ok, encoded = cv2.imencode(
-                    ".jpg",
-                    preview,
-                    [cv2.IMWRITE_JPEG_QUALITY, 75],
-                )
-                if ok:
-                    with self.frame_lock:
-                        self.frame = encoded.tobytes()
-                    self.update_state(last_frame_at=time.time())
-                next_preview_at = preview_at + 0.1
-            time.sleep(0.01)
+                with self.frame_lock:
+                    self.native_preview_frame = preview
+                    self.native_preview_received_at = frame_received_at
+                if not NATIVE_DESKTOP:
+                    ok, encoded = cv2.imencode(
+                        ".jpg",
+                        preview,
+                        [cv2.IMWRITE_JPEG_QUALITY, 75],
+                    )
+                    if ok:
+                        with self.frame_lock:
+                            self.frame = encoded.tobytes()
+                self.update_state(last_frame_at=time.time())
+                next_preview_at = preview_at + PREVIEW_INTERVAL_SECONDS
 
     def ptz_context(self):
         profile = self.get_profile()
@@ -2279,7 +2660,14 @@ class CameraRuntime:
                 self.stop_event.wait(0.1)
                 continue
             last_evaluated_detection_at = detection_at
-            velocity = follow_velocity(target, width, height, profile.zone.model_dump(), profile.follow_speed)
+            velocity = camera_follow_velocity(
+                target,
+                width,
+                height,
+                profile.target_frame_height,
+                profile.follow_speed,
+                profile.center_tolerance_px,
+            )
             if velocity == (0, 0, 0) or time.monotonic() - last_command_at >= 0.35:
                 try:
                     if velocity == (0, 0, 0):
@@ -2711,7 +3099,7 @@ def capture_loop():
         label = {
             "full_body": "Ganzkörper",
             "upper_body": "Oberkörper",
-            "face": "Gesicht",
+            "face": "Kopf",
         }[tracking_mode]
         with follow_lock:
             selected = selected_target_id

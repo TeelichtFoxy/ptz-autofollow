@@ -1,0 +1,1718 @@
+import json
+import sys
+import time
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class ApiClient:
+    def __init__(self, base_url, parent):
+        self.base_url = base_url.rstrip("/")
+        self.manager = QNetworkAccessManager(parent)
+
+    def request(self, method, path, payload=None, callback=None):
+        request = QNetworkRequest(QUrl(f"{self.base_url}{path}"))
+        request.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        body = json.dumps(payload or {}).encode("utf-8")
+        if method == "GET":
+            reply = self.manager.get(request)
+        elif method == "DELETE":
+            reply = self.manager.deleteResource(request)
+        else:
+            reply = self.manager.sendCustomRequest(request, method.encode("ascii"), body)
+
+        def finish():
+            status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+            raw = bytes(reply.readAll())
+            try:
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                data = {}
+            error = ""
+            if status is None or status == 0:
+                error = reply.errorString()
+            elif status >= 400:
+                error = data.get("detail", f"Anfrage fehlgeschlagen ({status})")
+            reply.deleteLater()
+            if callback is not None:
+                callback(data, error)
+
+        reply.finished.connect(finish)
+
+
+class CameraTile(QWidget):
+    activated = Signal(str)
+    target_activated = Signal(str, int)
+
+    def __init__(self, camera_id, parent=None):
+        super().__init__(parent)
+        self.camera_id = camera_id
+        self.camera = {}
+        self.image = QImage()
+        self.frame_received_at = 0.0
+        self.image_rect = None
+        self.setMinimumSize(300, 210)
+        self.setMouseTracking(True)
+
+    def set_camera(self, camera):
+        self.camera = camera or {}
+        self.update()
+
+    def set_frame(self, frame, received_at):
+        if frame is None:
+            self.image = QImage()
+            self.frame_received_at = 0.0
+            self.update()
+            return
+        if received_at == self.frame_received_at:
+            return
+        height, width = frame.shape[:2]
+        self.image = QImage(
+            frame.data,
+            width,
+            height,
+            frame.strides[0],
+            QImage.Format.Format_BGR888,
+        ).copy()
+        self.frame_received_at = received_at
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        header_height = 28
+        footer_height = 34
+        painter.fillRect(0, 0, self.width(), header_height, Qt.GlobalColor.darkGray)
+        painter.fillRect(
+            0,
+            self.height() - footer_height,
+            self.width(),
+            footer_height,
+            Qt.GlobalColor.darkGray,
+        )
+        name = self.camera.get("name", "Kamera")
+        state = "Verbunden" if self.camera.get("connected") else "Getrennt"
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(10, 19, f"{name} · {state}")
+
+        content = self.rect().adjusted(0, header_height, 0, -footer_height)
+        if not self.image.isNull():
+            scaled = self.image.size().scaled(
+                content.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+            )
+            x = content.x() + (content.width() - scaled.width()) // 2
+            y = content.y() + (content.height() - scaled.height()) // 2
+            self.image_rect = QRect(x, y, scaled.width(), scaled.height())
+            painter.drawImage(self.image_rect, self.image)
+            self._draw_overlays(painter)
+        else:
+            self.image_rect = None
+            message = self.camera.get("error") or (
+                "RTSP verbindet …"
+                if self.camera.get("rtsp_configured")
+                else "Kein RTSP-Stream konfiguriert"
+            )
+            painter.drawText(content, Qt.AlignmentFlag.AlignCenter, message)
+
+        fps = self.camera.get("fps", 0)
+        age_ms = (
+            max(0, round((time.monotonic() - self.frame_received_at) * 1000))
+            if self.frame_received_at
+            else 0
+        )
+        info = (
+            f"{self.camera.get('width', 0)}×{self.camera.get('height', 0)}"
+            f" · {round(fps)} fps · App-intern ab Decoder {age_ms} ms"
+        )
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(10, self.height() - 12, info)
+
+    def _draw_overlays(self, painter):
+        camera = self.camera
+        if self.image_rect is None:
+            return
+        width = max(1, camera.get("width", self.image.width()))
+        height = max(1, camera.get("height", self.image.height()))
+        target_height = camera.get("target_frame_height", 0.82) * height
+        target_width = target_height / 2
+        center = self.image_rect.center()
+        frame_width = target_width / width * self.image_rect.width()
+        frame_height = target_height / height * self.image_rect.height()
+        target_frame = QRectF(
+            center.x() - frame_width / 2,
+            center.y() - frame_height / 2,
+            frame_width,
+            frame_height,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#dc4b4b"), 2))
+        painter.drawRect(target_frame)
+
+        tolerance_px = camera.get("center_tolerance_px", 150)
+        tolerance_side = tolerance_px / width * self.image_rect.width()
+        tolerance_rect = QRectF(
+            center.x() - tolerance_side / 2,
+            center.y() - tolerance_side / 2,
+            tolerance_side,
+            tolerance_side,
+        )
+        painter.setPen(QPen(QColor("#f28c28"), 2))
+        painter.drawRect(tolerance_rect)
+
+        for target in camera.get("targets", []):
+            x = self.image_rect.x() + round(target["x"] / width * self.image_rect.width())
+            y = self.image_rect.y() + round(target["y"] / height * self.image_rect.height())
+            w = round(target["w"] / width * self.image_rect.width())
+            h = round(target["h"] / height * self.image_rect.height())
+            selected = target["id"] == camera.get("selected_target_id")
+            line_style = Qt.PenStyle.DashLine if selected else Qt.PenStyle.SolidLine
+            painter.setPen(QPen(QColor("#dc4b4b" if selected else "#52c98a"), 2, line_style))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(x, y, w, h)
+            painter.drawText(x + 4, y + 16, f"#{target['id']}")
+            if selected:
+                point_x = x + round(w / 2)
+                point_y = y + round(h / 2)
+                painter.setPen(QPen(QColor("#f28c28"), 3))
+                painter.drawLine(point_x - 8, point_y, point_x + 8, point_y)
+                painter.drawLine(point_x, point_y - 8, point_x, point_y + 8)
+                painter.setBrush(QColor("#f28c28"))
+                painter.drawEllipse(QPointF(point_x, point_y), 3, 3)
+
+    def mousePressEvent(self, event):
+        camera = self.camera
+        if self.image_rect and self.image_rect.contains(event.position().toPoint()):
+            point = event.position().toPoint()
+            width = max(1, camera.get("width", self.image.width()))
+            height = max(1, camera.get("height", self.image.height()))
+            source_x = (point.x() - self.image_rect.x()) * width / self.image_rect.width()
+            source_y = (point.y() - self.image_rect.y()) * height / self.image_rect.height()
+            for target in camera.get("targets", []):
+                if (
+                    target["x"] <= source_x <= target["x"] + target["w"]
+                    and target["y"] <= source_y <= target["y"] + target["h"]
+                ):
+                    self.target_activated.emit(self.camera_id, target["id"])
+                    return
+        self.activated.emit(self.camera_id)
+
+
+class TrackingCompositionPreview(QWidget):
+    target_frame_height_changed = Signal(float)
+    MIN_TARGET_HEIGHT = 0.2
+    MAX_TARGET_HEIGHT = 0.96
+    PREVIEW_SOURCE_WIDTH = 1920
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.target_frame_height = 0.82
+        self.center_tolerance_px = 150
+        self.frame_rect = QRectF()
+        self.target_rect = QRectF()
+        self.dragging_frame_edge = None
+        self.silhouette = QSvgRenderer(str(app_resource_path("static/tracking-silhouette.svg")))
+        if not self.silhouette.isValid():
+            raise RuntimeError("Die Tracking-Silhouette konnte nicht geladen werden")
+        self.setMinimumSize(640, 360)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def set_composition(self, target_frame_height, center_tolerance_px):
+        self.target_frame_height = min(
+            self.MAX_TARGET_HEIGHT,
+            max(self.MIN_TARGET_HEIGHT, target_frame_height),
+        )
+        self.center_tolerance_px = min(200, max(10, int(center_tolerance_px)))
+        self.update()
+
+    def _target_rect(self):
+        height = self.target_frame_height * self.frame_rect.height()
+        width = height / 2
+        center = self.frame_rect.center()
+        return QRectF(
+            center.x() - width / 2,
+            center.y() - height / 2,
+            width,
+            height,
+        )
+
+    def _tolerance_rect(self):
+        side = (
+            self.center_tolerance_px
+            * self.frame_rect.width()
+            / self.PREVIEW_SOURCE_WIDTH
+        )
+        center = self.frame_rect.center()
+        return QRectF(center.x() - side / 2, center.y() - side / 2, side, side)
+
+    def _target_edge_at(self, point):
+        target = self._target_rect()
+        hit_distance = max(9.0, self.frame_rect.width() / 70)
+        if target.top() - hit_distance <= point.y() <= target.bottom() + hit_distance:
+            if abs(point.x() - target.left()) <= hit_distance:
+                return "left"
+            if abs(point.x() - target.right()) <= hit_distance:
+                return "right"
+        if target.left() - hit_distance <= point.x() <= target.right() + hit_distance:
+            if abs(point.y() - target.top()) <= hit_distance:
+                return "top"
+            if abs(point.y() - target.bottom()) <= hit_distance:
+                return "bottom"
+        return None
+
+    def _layout_preview(self):
+        available = QRectF(self.rect()).adjusted(8, 8, -8, -8)
+        frame_width = min(available.width(), available.height() * 16 / 9)
+        frame_height = frame_width * 9 / 16
+        self.frame_rect = QRectF(
+            available.center().x() - frame_width / 2,
+            available.center().y() - frame_height / 2,
+            frame_width,
+            frame_height,
+        )
+        self.target_rect = self._target_rect()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#f2f2f2"))
+        self._layout_preview()
+        frame = self.frame_rect
+        if frame.isEmpty():
+            return
+
+        painter.fillRect(frame, QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#60656b"), 1))
+        painter.drawRect(frame)
+
+        self.silhouette.render(painter, frame)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#dc4b4b"), max(2.0, frame.width() / 180)))
+        painter.drawRect(self.target_rect)
+        handle_radius = max(4.0, frame.width() / 100)
+        painter.setBrush(QColor("#f2f2f2"))
+        for handle in (
+            QPointF(self.target_rect.left(), self.target_rect.center().y()),
+            QPointF(self.target_rect.right(), self.target_rect.center().y()),
+            QPointF(self.target_rect.center().x(), self.target_rect.top()),
+            QPointF(self.target_rect.center().x(), self.target_rect.bottom()),
+        ):
+            painter.drawEllipse(handle, handle_radius, handle_radius)
+
+        tolerance = self._tolerance_rect()
+        painter.setPen(QPen(QColor("#f28c28"), max(2.0, frame.width() / 220)))
+        painter.drawRect(tolerance)
+        center = frame.center()
+        cross_size = max(4.0, frame.width() / 100)
+        painter.drawLine(
+            QPointF(center.x() - cross_size, center.y()),
+            QPointF(center.x() + cross_size, center.y()),
+        )
+        painter.drawLine(
+            QPointF(center.x(), center.y() - cross_size),
+            QPointF(center.x(), center.y() + cross_size),
+        )
+
+    def mousePressEvent(self, event):
+        point = event.position().toPoint()
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        self.dragging_frame_edge = self._target_edge_at(point)
+        if self.dragging_frame_edge is not None:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        point = event.position()
+        if self.dragging_frame_edge is not None:
+            center = self.frame_rect.center()
+            if self.dragging_frame_edge in ("left", "right"):
+                height = abs(point.x() - center.x()) * 4
+            else:
+                height = abs(point.y() - center.y()) * 2
+            self.target_frame_height = min(
+                self.MAX_TARGET_HEIGHT,
+                max(self.MIN_TARGET_HEIGHT, height / self.frame_rect.height()),
+            )
+            self.update()
+            self.target_frame_height_changed.emit(self.target_frame_height)
+            event.accept()
+            return
+        edge = self._target_edge_at(point.toPoint())
+        if edge in ("left", "right"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif edge in ("top", "bottom"):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.dragging_frame_edge = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+def scrollable(widget):
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setWidget(widget)
+    return area
+
+
+def app_resource_path(relative_path):
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return root / relative_path
+
+
+def app_icon_path():
+    return app_resource_path("static/app-icon.svg")
+
+
+class NativeWindow(QMainWindow):
+    closing = Signal()
+
+    def __init__(self, api_url, backend):
+        super().__init__()
+        self.backend = backend
+        self.api = ApiClient(api_url, self)
+        self.camera_profiles = []
+        self.camera_tiles = {}
+        self.selected_camera_id = ""
+        self.max_cameras = 8
+        self.vmix_inputs = []
+        self.model_catalog = []
+        self.pending_preset_token = ""
+        self.vault_unlocked = False
+        self._loading_camera = False
+
+        self.setWindowTitle("PTZ RTSP Autofollow")
+        self.setWindowIcon(QIcon(str(app_icon_path())))
+        self.resize(1500, 960)
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self._build_vault_page()
+        self._build_dashboard()
+        self.stack.setCurrentWidget(self.vault_page)
+
+        self.statusBar().showMessage("Lokaler Dienst wird gestartet …")
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self.refresh_status)
+        self.frame_timer = QTimer(self)
+        self.frame_timer.timeout.connect(self.refresh_frames)
+
+    def _build_vault_page(self):
+        self.vault_page = QWidget()
+        outer = QVBoxLayout(self.vault_page)
+        outer.addStretch()
+        card = QGroupBox("PTZ RTSP Autofollow")
+        card.setMaximumWidth(540)
+        form = QVBoxLayout(card)
+        self.vault_intro = QLabel(
+            "Der Tresor schützt Kamera-Zugangsdaten und Einstellungen auf diesem Gerät."
+        )
+        self.vault_intro.setWordWrap(True)
+        form.addWidget(self.vault_intro)
+
+        self.vault_create_password = QLineEdit()
+        self.vault_create_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vault_confirm_password = QLineEdit()
+        self.vault_confirm_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vault_unlock_password = QLineEdit()
+        self.vault_unlock_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vault_error = QLabel()
+        self.vault_error.setWordWrap(True)
+        self.vault_error.setStyleSheet("color: #b00020")
+
+        self.vault_create_group = QWidget()
+        create_form = QFormLayout(self.vault_create_group)
+        create_form.addRow("Master-Passwort", self.vault_create_password)
+        create_form.addRow("Wiederholen", self.vault_confirm_password)
+        self.create_button = QPushButton("Tresor erstellen")
+        self.create_button.clicked.connect(self.create_vault)
+        create_form.addRow(self.create_button)
+
+        self.vault_unlock_group = QWidget()
+        unlock_form = QFormLayout(self.vault_unlock_group)
+        unlock_form.addRow("Master-Passwort", self.vault_unlock_password)
+        self.unlock_button = QPushButton("Entsperren")
+        self.unlock_button.clicked.connect(self.unlock_vault)
+        unlock_form.addRow(self.unlock_button)
+
+        form.addWidget(self.vault_create_group)
+        form.addWidget(self.vault_unlock_group)
+        form.addWidget(self.vault_error)
+        outer.addWidget(card, alignment=Qt.AlignmentFlag.AlignHCenter)
+        outer.addStretch()
+        self.stack.addWidget(self.vault_page)
+
+    def _build_dashboard(self):
+        self.dashboard = QWidget()
+        root = QVBoxLayout(self.dashboard)
+        header = QHBoxLayout()
+        title = QLabel("PTZ RTSP Autofollow")
+        title.setStyleSheet("font-size: 20px; font-weight: 600")
+        header.addWidget(title)
+        header.addStretch()
+        self.rtsp_status = QLabel("RTSP: getrennt")
+        self.ptz_status = QLabel("PTZ: getrennt")
+        self.tracker_status = QLabel("Tracker: wartet")
+        for label in (self.rtsp_status, self.ptz_status, self.tracker_status):
+            header.addWidget(label)
+        root.addLayout(header)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_content = QWidget()
+        self.preview_grid = QGridLayout(self.preview_content)
+        self.preview_scroll.setWidget(self.preview_content)
+        splitter.addWidget(self.preview_scroll)
+
+        self.tabs = QTabWidget()
+        self._build_camera_tab()
+        self._build_follow_tab()
+        self._build_director_tab()
+        self._build_models_tab()
+        self._build_performance_tab()
+        self._build_vault_management_tab()
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([450, 450])
+        root.addWidget(splitter)
+        self.stack.addWidget(self.dashboard)
+
+    def _build_camera_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.camera_selector = QComboBox()
+        self.camera_selector.currentIndexChanged.connect(self._camera_selected)
+        selector_row = QHBoxLayout()
+        selector_row.addWidget(self.camera_selector, 1)
+        self.new_camera_button = QPushButton("Neue Kamera")
+        self.new_camera_button.clicked.connect(self.new_camera)
+        selector_row.addWidget(self.new_camera_button)
+        layout.addLayout(selector_row)
+
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        self.camera_name = QLineEdit()
+        self.rtsp_url = QLineEdit()
+        self.rtsp_url.setPlaceholderText("Leer lassen, um die gespeicherte URL beizubehalten")
+        self.onvif_host = QLineEdit()
+        self.onvif_port = QSpinBox()
+        self.onvif_port.setRange(1, 65535)
+        self.onvif_port.setValue(80)
+        self.onvif_username = QLineEdit()
+        self.onvif_password = QLineEdit()
+        self.onvif_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.onvif_password.setPlaceholderText("Leer lassen, um beizubehalten")
+        self.tracking_mode = QComboBox()
+        for label, value in (
+            ("Person · Ganzkörper", "full_body"),
+            ("Person · Oberkörper", "upper_body"),
+            ("Kopf", "face"),
+        ):
+            self.tracking_mode.addItem(label, value)
+        self.detection_interval = QSpinBox()
+        self.detection_interval.setRange(20, 5000)
+        self.detection_interval.setSingleStep(10)
+        self.person_model = QComboBox()
+        self.fullscreen_input = QComboBox()
+        self.fullscreen_input.setEditable(True)
+        self.presentation_input = QComboBox()
+        self.presentation_input.setEditable(True)
+
+        for label, widget in (
+            ("Kameraname", self.camera_name),
+            ("RTSP-URL", self.rtsp_url),
+            ("ONVIF Host", self.onvif_host),
+            ("ONVIF Port", self.onvif_port),
+            ("Benutzer", self.onvif_username),
+            ("ONVIF-Passwort", self.onvif_password),
+            ("Erkennungsziel", self.tracking_mode),
+            ("Erkennungsintervall (ms)", self.detection_interval),
+            ("Personenmodell", self.person_model),
+            ("vMix Full-Screen-Input", self.fullscreen_input),
+            ("vMix Presentation-Input", self.presentation_input),
+        ):
+            form.addRow(label, widget)
+        layout.addWidget(scrollable(form_widget), 1)
+
+        actions = QGridLayout()
+        save = QPushButton("Kamera speichern")
+        save.clicked.connect(self.save_camera)
+        self.delete_camera_button = QPushButton("Kamera löschen")
+        self.delete_camera_button.clicked.connect(self.delete_camera)
+        reveal = QPushButton("Zugangsdaten anzeigen")
+        reveal.clicked.connect(self.reveal_camera_credentials)
+        delete_rtsp = QPushButton("RTSP löschen")
+        delete_rtsp.clicked.connect(lambda: self.delete_camera_credential("rtsp"))
+        delete_password = QPushButton("ONVIF-Passwort löschen")
+        delete_password.clicked.connect(lambda: self.delete_camera_credential("onvif"))
+        for index, button in enumerate(
+            (save, self.delete_camera_button, reveal, delete_rtsp, delete_password)
+        ):
+            actions.addWidget(button, index // 2, index % 2)
+        layout.addLayout(actions)
+        self.tabs.addTab(page, "Kamera")
+
+    def _build_follow_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.legacy_zone = {"left": 0.3, "top": 0.15, "right": 0.7, "bottom": 0.85}
+        self.follow_status = QLabel("Auto-Follow aus")
+        self.follow_status.setWordWrap(True)
+        layout.addWidget(self.follow_status)
+        row = QHBoxLayout()
+        self.follow_button = QPushButton("Auto-Follow starten")
+        self.follow_button.clicked.connect(self.toggle_follow)
+        deselect = QPushButton("Ziel lösen")
+        deselect.clicked.connect(lambda: self.select_target(None))
+        row.addWidget(self.follow_button)
+        row.addWidget(deselect)
+        layout.addLayout(row)
+
+        pad = QGridLayout()
+        directions = (
+            ("▲", 0, 1, {"pan": 0, "tilt": 0.5}),
+            ("◀", 1, 0, {"pan": -0.5, "tilt": 0}),
+            ("■", 1, 1, {"stop": True}),
+            ("▶", 1, 2, {"pan": 0.5, "tilt": 0}),
+            ("▼", 2, 1, {"pan": 0, "tilt": -0.5}),
+        )
+        for label, row_index, column, command in directions:
+            button = QPushButton(label)
+            button.setMinimumSize(54, 42)
+            if command.get("stop"):
+                button.clicked.connect(lambda _checked=False: self.send_ptz({"stop": True}))
+            else:
+                button.pressed.connect(lambda cmd=command: self.send_ptz(cmd))
+                button.released.connect(lambda: self.send_ptz({"stop": True}))
+            pad.addWidget(button, row_index, column)
+        layout.addLayout(pad)
+
+        zoom_row = QHBoxLayout()
+        for label, value in (("− Zoom", -0.5), ("+ Zoom", 0.5)):
+            button = QPushButton(label)
+            button.pressed.connect(lambda zoom=value: self.send_ptz({"zoom": zoom}))
+            button.released.connect(lambda: self.send_ptz({"stop": True}))
+            zoom_row.addWidget(button)
+        layout.addLayout(zoom_row)
+
+        self.follow_speed = QDoubleSpinBox()
+        self.follow_speed.setRange(0.05, 0.35)
+        self.follow_speed.setSingleStep(0.01)
+        self.follow_speed.setSuffix(" ×")
+        self.lost_action = QComboBox()
+        self.lost_action.addItem("Zum Preset zurück", "preset")
+        self.lost_action.addItem("Position halten", "hold")
+        self.lost_delay = QSpinBox()
+        self.lost_delay.setRange(1, 30)
+        self.center_tolerance = QSpinBox()
+        self.center_tolerance.setRange(10, 200)
+        self.center_tolerance.setSingleStep(1)
+        self.center_tolerance.setValue(150)
+        self.center_tolerance.setSuffix(" Quellpixel")
+        self.preset_selector = QComboBox()
+        self.preset_selector.currentIndexChanged.connect(self._preset_changed)
+        zone_form_widget = QWidget()
+        zone_form = QFormLayout(zone_form_widget)
+        zone_form.addRow("Geschwindigkeit", self.follow_speed)
+        zone_form.addRow("Anker-Toleranz", self.center_tolerance)
+        zone_form.addRow("Bei Zielverlust", self.lost_action)
+        zone_form.addRow("Wartezeit (Sekunden)", self.lost_delay)
+        zone_form.addRow("Rückkehr-Preset", self.preset_selector)
+        layout.addWidget(zone_form_widget)
+
+        composition_group = QGroupBox("Tracking-Komposition · 16:9")
+        composition_layout = QVBoxLayout(composition_group)
+        composition_description = QLabel(
+            "Der rote Rahmen gibt die gewünschte Personengröße vor (Höhe/Breite "
+            "2:1). Ziehe eine Kante zum Anpassen. Der Personenmittelpunkt bleibt "
+            "fest in der Bildmitte; das orange Quadrat zeigt die einstellbare "
+            "Anker-Toleranz in Quellpixeln."
+        )
+        composition_description.setWordWrap(True)
+        composition_layout.addWidget(composition_description)
+        self.tracking_preview = TrackingCompositionPreview()
+        self.tracking_preview.target_frame_height_changed.connect(
+            self._composition_target_frame_changed
+        )
+        composition_layout.addWidget(
+            self.tracking_preview,
+            alignment=Qt.AlignmentFlag.AlignHCenter,
+        )
+        self.target_frame_status = QLabel()
+        composition_layout.addWidget(self.target_frame_status)
+        layout.insertWidget(2, composition_group)
+
+        self.tracking_mode.currentIndexChanged.connect(self._update_tracking_preview)
+        self.center_tolerance.valueChanged.connect(self._update_tracking_preview)
+        self._update_tracking_preview()
+
+        preset_row = QHBoxLayout()
+        save_preset = QPushButton("Aktuelle Position speichern")
+        save_preset.clicked.connect(self.save_preset)
+        goto_preset = QPushButton("Preset anfahren")
+        goto_preset.clicked.connect(self.goto_preset)
+        preset_row.addWidget(save_preset)
+        preset_row.addWidget(goto_preset)
+        layout.addLayout(preset_row)
+        save_follow = QPushButton("Follow-Einstellungen speichern")
+        save_follow.clicked.connect(self.save_follow_settings)
+        layout.addWidget(save_follow)
+        layout.addStretch()
+        self.tabs.addTab(scrollable(page), "Follow / PTZ")
+
+    def _build_director_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.vmix_host = QLineEdit("127.0.0.1")
+        self.vmix_port = QSpinBox()
+        self.vmix_port.setRange(1, 65535)
+        self.vmix_port.setValue(8088)
+        self.director_dwell = QSpinBox()
+        self.director_dwell.setRange(50, 5000)
+        self.director_dwell.setSingleStep(50)
+        self.director_enabled = QCheckBox("Auto-Director aktiv")
+        self.director_status = QLabel("Auto-Director aus")
+        self.director_status.setWordWrap(True)
+        load_inputs = QPushButton("vMix verbinden und Inputs laden")
+        load_inputs.clicked.connect(self.load_vmix_inputs)
+        save = QPushButton("Director-Einstellungen speichern")
+        save.clicked.connect(self.save_director_settings)
+        form.addRow("vMix-Host oder IP", self.vmix_host)
+        form.addRow("Web-API-Port", self.vmix_port)
+        form.addRow("Szenen-Dwell (ms)", self.director_dwell)
+        form.addRow(self.director_enabled)
+        form.addRow(self.director_status)
+        form.addRow(load_inputs)
+        form.addRow(save)
+        self.tabs.addTab(page, "vMix")
+
+    def _build_models_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.model_search = QLineEdit()
+        self.model_search.setPlaceholderText("Modell suchen")
+        self.model_search.textChanged.connect(self.render_models)
+        layout.addWidget(self.model_search)
+        self.model_list = QListWidget()
+        self.model_list.currentItemChanged.connect(self._model_selected)
+        layout.addWidget(self.model_list, 1)
+        self.model_detail = QLabel(
+            "Nur geprüfte, kompatible Modelle werden angeboten. Downloads werden per SHA-256 geprüft."
+        )
+        self.model_detail.setWordWrap(True)
+        layout.addWidget(self.model_detail)
+        refresh = QPushButton("Modellkatalog aktualisieren")
+        refresh.clicked.connect(self.load_models)
+        layout.addWidget(refresh)
+        model_actions = QHBoxLayout()
+        select_model = QPushButton("Als Modell für diese Kamera wählen")
+        select_model.clicked.connect(self.select_model_for_camera)
+        download_model = QPushButton("Ausgewähltes Modell herunterladen")
+        download_model.clicked.connect(self.download_selected_model)
+        model_actions.addWidget(select_model)
+        model_actions.addWidget(download_model)
+        layout.addLayout(model_actions)
+        self.tabs.addTab(page, "Modelle")
+
+    def _build_performance_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.inference_device = QComboBox()
+        self.inference_device.currentIndexChanged.connect(self._inference_device_changed)
+        self.inference_status = QLabel()
+        self.inference_status.setWordWrap(True)
+        refresh = QPushButton("Verfügbare Geräte erkennen")
+        refresh.clicked.connect(self.load_inference_devices)
+        save = QPushButton("Rechengerät speichern")
+        save.clicked.connect(self.save_inference_device)
+        form.addRow("Personen-Erkennung", self.inference_device)
+        form.addRow(self.inference_status)
+        form.addRow(refresh)
+        form.addRow(save)
+        form.addRow(
+            QLabel(
+                "Die Personenerkennung nutzt das ausgewählte Gerät. YuNet für Gesicht/Kopfausrichtung läuft derzeit über OpenCV auf der CPU. "
+                "Die Geräteauswahl hängt von Runtime, Treiber und Hardware ab."
+            )
+        )
+        self.tabs.addTab(page, "Leistung")
+
+    def _build_vault_management_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.master_current = QLineEdit()
+        self.master_current.setEchoMode(QLineEdit.EchoMode.Password)
+        self.master_new = QLineEdit()
+        self.master_new.setEchoMode(QLineEdit.EchoMode.Password)
+        self.master_new_confirm = QLineEdit()
+        self.master_new_confirm.setEchoMode(QLineEdit.EchoMode.Password)
+        lock = QPushButton("Tresor sperren")
+        lock.clicked.connect(self.lock_vault)
+        change = QPushButton("Master-Passwort ändern")
+        change.clicked.connect(self.change_master_password)
+        delete = QPushButton("Tresor dauerhaft löschen")
+        delete.clicked.connect(self.delete_vault)
+        form.addRow(lock)
+        form.addRow("Aktuelles Passwort", self.master_current)
+        form.addRow("Neues Passwort", self.master_new)
+        form.addRow("Wiederholen", self.master_new_confirm)
+        form.addRow(change)
+        form.addRow(delete)
+        form.addRow(
+            QLabel("Der Tresor liegt verschlüsselt im Benutzer-Konfigurationsordner. Die Deinstallation löscht ihn nicht.")
+        )
+        self.tabs.addTab(page, "Tresor")
+
+    def initialize_vault(self):
+        self.api.request("GET", "/api/vault/status", callback=self._vault_status_received)
+
+    def _vault_status_received(self, data, error):
+        if error:
+            self.vault_error.setText(error)
+            return
+        self.vault_create_group.setVisible(not data.get("has_vault", False))
+        self.vault_unlock_group.setVisible(data.get("has_vault", False))
+        self.vault_error.setText("")
+        if data.get("unlocked"):
+            self.show_dashboard()
+
+    def create_vault(self):
+        password = self.vault_create_password.text()
+        if not password:
+            self.vault_error.setText("Bitte ein Master-Passwort eingeben.")
+            return
+        if password != self.vault_confirm_password.text():
+            self.vault_error.setText("Master-Passwörter stimmen nicht überein.")
+            return
+        self.api.request(
+            "POST",
+            "/api/vault/create",
+            {"master_password": password, "confirmation": self.vault_confirm_password.text()},
+            lambda data, error: self._vault_action_finished(data, error, "Tresor erstellt"),
+        )
+
+    def unlock_vault(self):
+        self.api.request(
+            "POST",
+            "/api/vault/unlock",
+            {"master_password": self.vault_unlock_password.text()},
+            lambda data, error: self._vault_action_finished(data, error, "Tresor entsperrt"),
+        )
+
+    def _vault_action_finished(self, _data, error, success):
+        if error:
+            self.vault_error.setText(error)
+            return
+        self.vault_create_password.clear()
+        self.vault_confirm_password.clear()
+        self.vault_unlock_password.clear()
+        self.vault_error.clear()
+        self.statusBar().showMessage(success, 5000)
+        self.show_dashboard()
+
+    def start(self):
+        self.initialize_vault()
+
+    def show_dashboard(self):
+        self.vault_unlocked = True
+        self.stack.setCurrentWidget(self.dashboard)
+        self.status_timer.start(1000)
+        self.frame_timer.start(33)
+        self.load_models()
+        self.load_inference_devices()
+        self.load_director_settings()
+        self.refresh_status()
+
+    def show_vault(self, message=""):
+        self.vault_unlocked = False
+        self.status_timer.stop()
+        self.frame_timer.stop()
+        self.camera_profiles = []
+        self.selected_camera_id = ""
+        for tile in self.camera_tiles.values():
+            tile.set_camera({})
+            tile.set_frame(None, 0)
+        self.camera_selector.clear()
+        self.vault_error.setText(message)
+        self.initialize_vault()
+        self.stack.setCurrentWidget(self.vault_page)
+
+    def refresh_status(self):
+        if not self.vault_unlocked:
+            return
+        self.api.request("GET", "/api/cameras", callback=self._cameras_received)
+        self.api.request("GET", "/api/director", callback=self._director_status_received)
+
+    def _cameras_received(self, data, error):
+        if error:
+            self.statusBar().showMessage(error, 5000)
+            return
+        cameras = data.get("cameras", [])
+        self.max_cameras = data.get("max_cameras", 8)
+        self.camera_profiles = cameras
+        valid_ids = {camera["id"] for camera in cameras}
+        if self.selected_camera_id not in valid_ids:
+            self.selected_camera_id = cameras[0]["id"] if cameras else ""
+            self._load_selected_camera()
+        self._refresh_camera_selector()
+        self._refresh_camera_tiles()
+        self._update_selected_status()
+
+    def _refresh_camera_selector(self):
+        items = [(camera["name"], camera["id"]) for camera in self.camera_profiles]
+        existing = [
+            (self.camera_selector.itemText(index), self.camera_selector.itemData(index))
+            for index in range(self.camera_selector.count())
+        ]
+        self.camera_selector.blockSignals(True)
+        if existing != items:
+            self.camera_selector.clear()
+            for name, camera_id in items:
+                self.camera_selector.addItem(name, camera_id)
+        index = self.camera_selector.findData(self.selected_camera_id)
+        self.camera_selector.setCurrentIndex(index)
+        self.camera_selector.blockSignals(False)
+        self.delete_camera_button.setEnabled(bool(self.selected_camera_id))
+        self.new_camera_button.setEnabled(len(items) < self.max_cameras)
+        self.new_camera_button.setText(
+            "Neue Kamera"
+            if len(items) < self.max_cameras
+            else f"Kameralimit erreicht ({self.max_cameras})"
+        )
+
+    def _refresh_camera_tiles(self):
+        ids = {camera["id"] for camera in self.camera_profiles}
+        for camera_id in tuple(self.camera_tiles):
+            if camera_id not in ids:
+                tile = self.camera_tiles.pop(camera_id)
+                self.preview_grid.removeWidget(tile)
+                tile.deleteLater()
+        for index, camera in enumerate(self.camera_profiles):
+            tile = self.camera_tiles.get(camera["id"])
+            if tile is None:
+                tile = CameraTile(camera["id"])
+                tile.activated.connect(self.select_camera)
+                tile.target_activated.connect(self._tile_target_selected)
+                self.camera_tiles[camera["id"]] = tile
+            self.preview_grid.addWidget(tile, index // 2, index % 2)
+            tile.set_camera(camera)
+            tile.setStyleSheet(
+                "border: 2px solid #d6a800"
+                if camera["id"] == self.selected_camera_id
+                else "border: 1px solid #555"
+            )
+
+    def refresh_frames(self):
+        if not self.vault_unlocked:
+            return
+        with self.backend.camera_runtimes_lock:
+            runtimes = dict(self.backend.camera_runtimes)
+        for camera_id, tile in self.camera_tiles.items():
+            runtime = runtimes.get(camera_id)
+            if runtime is not None:
+                frame, received_at = runtime.get_native_preview()
+                tile.set_frame(frame, received_at)
+
+    def _camera_selected(self, index):
+        camera_id = self.camera_selector.itemData(index)
+        if camera_id and camera_id != self.selected_camera_id:
+            self.select_camera(camera_id)
+
+    def select_camera(self, camera_id):
+        self.selected_camera_id = camera_id
+        self._refresh_camera_selector()
+        self._load_selected_camera()
+        self._update_selected_status()
+        if camera_id:
+            self.load_presets()
+
+    def _load_selected_camera(self):
+        camera = self._selected_camera()
+        self._loading_camera = True
+        if camera is None:
+            self.camera_name.clear()
+            self.rtsp_url.clear()
+            self.onvif_host.clear()
+            self.onvif_port.setValue(80)
+            self.onvif_username.clear()
+            self.onvif_password.clear()
+            self.tracking_mode.setCurrentIndex(0)
+            self.detection_interval.setValue(500)
+            self.person_model.setCurrentIndex(max(0, self.person_model.findData("yolo11n")))
+            self._set_input_combo(self.fullscreen_input, "")
+            self._set_input_combo(self.presentation_input, "")
+            self._loading_camera = False
+            self._load_follow_form({})
+            return
+        self.camera_name.setText(camera.get("name", ""))
+        self.rtsp_url.clear()
+        self.rtsp_url.setPlaceholderText(
+            "Gespeichert · leer lassen zum Beibehalten"
+            if camera.get("rtsp_saved")
+            else "rtsp://…"
+        )
+        self.onvif_host.setText(camera.get("onvif_host", ""))
+        self.onvif_port.setValue(camera.get("onvif_port", 80))
+        self.onvif_username.setText(camera.get("onvif_username", ""))
+        self.onvif_password.clear()
+        self.onvif_password.setPlaceholderText(
+            "Gespeichert · leer lassen zum Beibehalten"
+            if camera.get("onvif_password_saved")
+            else ""
+        )
+        self.tracking_mode.setCurrentIndex(
+            max(0, self.tracking_mode.findData(camera.get("tracking_mode", "full_body")))
+        )
+        self.detection_interval.setValue(camera.get("detection_interval_ms", 500))
+        self.person_model.setCurrentIndex(
+            max(0, self.person_model.findData(camera.get("person_model_id", "yolo11n")))
+        )
+        self._set_input_combo(self.fullscreen_input, camera.get("vmix_fullscreen_input", ""))
+        self._set_input_combo(
+            self.presentation_input,
+            camera.get("vmix_presentation_input", ""),
+        )
+        self._load_follow_form(camera)
+        self._loading_camera = False
+
+    def _set_input_combo(self, combo, selected):
+        combo.clear()
+        combo.addItem("Nicht zugeordnet", "")
+        for item in self.vmix_inputs:
+            combo.addItem(f"{item['number']} · {item['title']}", item["key"])
+        if selected and combo.findData(selected) < 0:
+            combo.addItem(selected, selected)
+        index = combo.findData(selected or "")
+        combo.setCurrentIndex(max(0, index))
+        if combo.isEditable():
+            combo.setEditText(combo.currentText())
+
+    def new_camera(self):
+        self.selected_camera_id = ""
+        self.camera_selector.setCurrentIndex(-1)
+        self._load_selected_camera()
+        self.statusBar().showMessage("Neue Kamera hinzufügen", 4000)
+
+    def save_camera(self):
+        payload = {
+            "name": self.camera_name.text().strip(),
+            "rtsp_url": self.rtsp_url.text().strip(),
+            "onvif_host": self.onvif_host.text().strip(),
+            "onvif_port": self.onvif_port.value(),
+            "onvif_username": self.onvif_username.text().strip(),
+            "onvif_password": self.onvif_password.text(),
+            "tracking_mode": self.tracking_mode.currentData(),
+            "detection_interval_ms": self.detection_interval.value(),
+            "person_model_id": self.person_model.currentData() or "yolo11n",
+            "vmix_fullscreen_input": self.fullscreen_input.currentData() or self.fullscreen_input.currentText(),
+            "vmix_presentation_input": self.presentation_input.currentData() or self.presentation_input.currentText(),
+            **self._follow_values(),
+        }
+        if self.selected_camera_id:
+            path = f"/api/cameras/{self.selected_camera_id}"
+            method = "PUT"
+        else:
+            path = "/api/cameras"
+            method = "POST"
+
+        def finished(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            if data.get("id"):
+                self.selected_camera_id = data["id"]
+            self.rtsp_url.clear()
+            self.onvif_password.clear()
+            self.refresh_status()
+            self.statusBar().showMessage("Kamera gespeichert", 5000)
+
+        self.api.request(method, path, payload, finished)
+
+    def delete_camera(self):
+        camera = self._selected_camera()
+        if not camera:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Kamera löschen",
+            f"„{camera['name']}“ und ihre Einstellungen löschen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.api.request(
+            "DELETE",
+            f"/api/cameras/{camera['id']}",
+            callback=lambda _data, error: self._after_camera_delete(camera, error),
+        )
+
+    def _after_camera_delete(self, camera, error):
+        if error:
+            self.statusBar().showMessage(error, 8000)
+        else:
+            self.selected_camera_id = ""
+            self.refresh_status()
+            self.statusBar().showMessage(f"„{camera['name']}“ gelöscht", 5000)
+
+    def reveal_camera_credentials(self):
+        if not self.selected_camera_id:
+            return
+        password, ok = QInputDialog.getText(
+            self,
+            "Zugangsdaten anzeigen",
+            "Master-Passwort:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/reveal",
+            {"master_password": password},
+            self._credentials_received,
+        )
+
+    def _credentials_received(self, data, error):
+        if error:
+            self.statusBar().showMessage(error, 8000)
+            return
+        self.rtsp_url.setText(data.get("rtsp_url", ""))
+        self.onvif_password.setText(data.get("onvif_password", ""))
+        self.statusBar().showMessage("Zugangsdaten nur für diese Sitzung angezeigt", 5000)
+
+    def delete_camera_credential(self, kind):
+        if not self.selected_camera_id:
+            return
+        label = "RTSP-URL" if kind == "rtsp" else "ONVIF-Passwort"
+        answer = QMessageBox.question(
+            self,
+            f"{label} löschen",
+            f"{label} dauerhaft aus dem Tresor löschen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/credentials/delete",
+            {"kind": kind},
+            lambda _data, error: self._credential_deleted(kind, error),
+        )
+
+    def _credential_deleted(self, kind, error):
+        if error:
+            self.statusBar().showMessage(error, 8000)
+            return
+        (self.rtsp_url if kind == "rtsp" else self.onvif_password).clear()
+        self.refresh_status()
+
+    def _follow_values(self):
+        return {
+            "zone": self.legacy_zone.copy(),
+            "target_frame_height": self.tracking_preview.target_frame_height,
+            "center_tolerance_px": self.center_tolerance.value(),
+            "follow_speed": self.follow_speed.value(),
+            "lost_target_action": self.lost_action.currentData(),
+            "lost_target_delay_seconds": self.lost_delay.value(),
+            "preset_token": self.preset_selector.currentData() or None,
+        }
+
+    def _load_follow_form(self, camera):
+        self.legacy_zone = camera.get(
+            "zone",
+            {"left": 0.3, "top": 0.15, "right": 0.7, "bottom": 0.85},
+        ).copy()
+        self.tracking_preview.set_composition(
+            camera.get("target_frame_height", 0.82),
+            camera.get("center_tolerance_px", 150),
+        )
+        self.center_tolerance.setValue(camera.get("center_tolerance_px", 150))
+        self.follow_speed.setValue(camera.get("follow_speed", 0.15))
+        self.lost_action.setCurrentIndex(
+            max(0, self.lost_action.findData(camera.get("lost_target_action", "preset")))
+        )
+        self.lost_delay.setValue(camera.get("lost_target_delay_seconds", 3))
+        self.preset_selector.clear()
+        self.preset_selector.addItem("Kein Preset", "")
+        self.preset_selector.setCurrentIndex(0)
+        self._update_tracking_preview()
+
+    def _update_tracking_preview(self, *_args):
+        if not hasattr(self, "tracking_preview"):
+            return
+        self.tracking_preview.set_composition(
+            self.tracking_preview.target_frame_height,
+            self.center_tolerance.value(),
+        )
+        self._composition_target_frame_changed(
+            self.tracking_preview.target_frame_height
+        )
+
+    def _composition_target_frame_changed(self, height):
+        self.target_frame_status.setText(
+            f"Zielrahmen: Höhe {height:.0%} · Höhe/Breite 2:1 · "
+            f"Anker-Toleranz {self.center_tolerance.value()} Quellpixel"
+        )
+
+    def save_follow_settings(self):
+        if not self.selected_camera_id:
+            self.statusBar().showMessage("Bitte zuerst eine Kamera auswählen", 5000)
+            return
+        values = self._follow_values()
+        payload = {
+            "target_frame_height": values["target_frame_height"],
+            "center_tolerance_px": values["center_tolerance_px"],
+            "speed": values["follow_speed"],
+            "lost_target_action": values["lost_target_action"],
+            "lost_target_delay_seconds": values["lost_target_delay_seconds"],
+            "preset_token": values["preset_token"],
+        }
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/follow/config",
+            payload,
+            lambda _data, error: self.statusBar().showMessage(
+                error or "Follow-Einstellungen gespeichert",
+                6000,
+            ),
+        )
+
+    def _tile_target_selected(self, camera_id, target_id):
+        self.select_camera(camera_id)
+        self.select_target(target_id)
+
+    def select_target(self, target_id):
+        if not self.selected_camera_id:
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/target",
+            {"target_id": target_id},
+            lambda _data, error: self.statusBar().showMessage(
+                error or ("Ziel ausgewählt" if target_id is not None else "Ziel gelöst"),
+                5000,
+            ),
+        )
+
+    def toggle_follow(self):
+        camera = self._selected_camera()
+        if not camera:
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{camera['id']}/follow",
+            {"enabled": not camera.get("follow_enabled", False)},
+            lambda _data, error: self.statusBar().showMessage(
+                error or "Auto-Follow aktualisiert",
+                6000,
+            ),
+        )
+
+    def send_ptz(self, command):
+        if not self.selected_camera_id:
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/ptz",
+            command,
+            lambda _data, error: self.statusBar().showMessage(error, 6000) if error else None,
+        )
+
+    def load_presets(self):
+        camera = self._selected_camera()
+        if not camera or not camera.get("onvif_configured"):
+            return
+
+        def finished(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            selected = (
+                self.pending_preset_token
+                or camera.get("fallback_preset_token")
+                or self.preset_selector.currentData()
+            )
+            self.preset_selector.blockSignals(True)
+            self.preset_selector.clear()
+            self.preset_selector.addItem("Kein Preset", "")
+            for preset in data:
+                self.preset_selector.addItem(preset["name"], preset["token"])
+            index = self.preset_selector.findData(selected)
+            self.preset_selector.setCurrentIndex(max(0, index))
+            self.preset_selector.blockSignals(False)
+            self.pending_preset_token = ""
+
+        self.api.request(
+            "GET",
+            f"/api/cameras/{camera['id']}/presets",
+            callback=finished,
+        )
+
+    def _preset_changed(self, _index):
+        if not self._loading_camera and self.selected_camera_id:
+            self.save_follow_settings()
+
+    def save_preset(self):
+        if not self.selected_camera_id:
+            return
+        name, ok = QInputDialog.getText(self, "Preset speichern", "Preset-Name:")
+        if not ok or not name.strip():
+            return
+
+        def saved(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            self.pending_preset_token = data.get("token", "")
+            self.load_presets()
+            self.statusBar().showMessage("Preset gespeichert", 5000)
+
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/presets/save",
+            {"name": name.strip()},
+            saved,
+        )
+
+    def goto_preset(self):
+        token = self.preset_selector.currentData()
+        if not token or not self.selected_camera_id:
+            self.statusBar().showMessage("Bitte zuerst ein Preset auswählen", 5000)
+            return
+        self.api.request(
+            "POST",
+            f"/api/cameras/{self.selected_camera_id}/presets/goto",
+            {"token": token},
+            lambda _data, error: self.statusBar().showMessage(
+                error or "Preset wird angefahren",
+                5000,
+            ),
+        )
+
+    def load_director_settings(self):
+        self.api.request("GET", "/api/director", callback=self._director_settings_received)
+
+    def _director_settings_received(self, data, error):
+        if error:
+            if "423" not in error:
+                self.statusBar().showMessage(error, 6000)
+            return
+        self.vmix_host.setText(data.get("vmix_host", "127.0.0.1"))
+        self.vmix_port.setValue(data.get("vmix_port", 8088))
+        self.director_dwell.setValue(data.get("switch_dwell_ms", 500))
+        self.director_enabled.setChecked(data.get("enabled", False))
+        self._director_status_received(data, "")
+
+    def save_director_settings(self):
+        payload = {
+            "enabled": self.director_enabled.isChecked(),
+            "vmix_host": self.vmix_host.text().strip(),
+            "vmix_port": self.vmix_port.value(),
+            "switch_dwell_ms": self.director_dwell.value(),
+        }
+        self.api.request(
+            "PUT",
+            "/api/director",
+            payload,
+            lambda data, error: self._director_save_finished(data, error),
+        )
+
+    def _director_save_finished(self, data, error):
+        if error:
+            self.statusBar().showMessage(error, 8000)
+        else:
+            self._director_status_received(data, "")
+            self.statusBar().showMessage("Director-Einstellungen gespeichert", 5000)
+
+    def _director_status_received(self, data, error):
+        if error:
+            self.director_status.setText(error)
+            return
+        self.director_status.setText(
+            f"{'Aktiv' if data.get('enabled') else 'Aus'} · "
+            f"{data.get('error') or data.get('active_input_title') or 'Warte auf vMix'}"
+        )
+
+    def load_vmix_inputs(self):
+        def loaded(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            self.vmix_inputs = data.get("inputs", [])
+            self._load_selected_camera()
+            self.statusBar().showMessage(
+                f"{len(self.vmix_inputs)} vMix-Inputs geladen",
+                5000,
+            )
+
+        def saved(_data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            self.api.request("GET", "/api/director/inputs", callback=loaded)
+
+        payload = {
+            "enabled": self.director_enabled.isChecked(),
+            "vmix_host": self.vmix_host.text().strip(),
+            "vmix_port": self.vmix_port.value(),
+            "switch_dwell_ms": self.director_dwell.value(),
+        }
+        self.api.request("PUT", "/api/director", payload, saved)
+
+    def load_models(self):
+        if not self.vault_unlocked:
+            return
+        self.api.request("GET", "/api/models", callback=self._models_received)
+
+    def _models_received(self, data, error):
+        if error:
+            self.statusBar().showMessage(error, 8000)
+            return
+        self.model_catalog = data.get("models", [])
+        current = self.person_model.currentData()
+        self.person_model.blockSignals(True)
+        self.person_model.clear()
+        for model in self.model_catalog:
+            if model["target"] == "person":
+                self.person_model.addItem(
+                    f"{model['name']} · {'lokal' if model['installed'] else 'Download nötig'}",
+                    model["id"],
+                )
+        index = self.person_model.findData(current)
+        self.person_model.setCurrentIndex(max(0, index))
+        self.person_model.blockSignals(False)
+        camera = self._selected_camera()
+        if camera:
+            camera_model_index = self.person_model.findData(camera.get("person_model_id"))
+            if camera_model_index >= 0:
+                self.person_model.setCurrentIndex(camera_model_index)
+        self.render_models()
+
+    def render_models(self):
+        query = self.model_search.text().strip().casefold()
+        self.model_list.clear()
+        for model in self.model_catalog:
+            search_text = " ".join(
+                str(model.get(key, ""))
+                for key in ("name", "target", "description", "license")
+            ).casefold()
+            if query and query not in search_text:
+                continue
+            status = "Installiert" if model["installed"] else "Download nötig"
+            item = QListWidgetItem(
+                f"{model['name']} · {model['target']} · {model['license']} · {status}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, model["id"])
+            self.model_list.addItem(item)
+        if self.model_catalog:
+            self.model_detail.setText(
+                f"{len(self.model_catalog)} geprüfte Modelle. Für Personen: YOLO11n oder MediaPipe; Gesicht nutzt YuNet."
+            )
+
+    def _model_selected(self, item, _previous):
+        model_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+        model = next(
+            (entry for entry in self.model_catalog if entry["id"] == model_id),
+            None,
+        )
+        if model:
+            self.model_detail.setText(
+                f"{model['name']} · {model['target']} · {model['license']}\n"
+                f"{model['description']}\n"
+                f"{'Installiert' if model['installed'] else 'Download erforderlich'}"
+            )
+
+    def select_model_for_camera(self):
+        item = self.model_list.currentItem()
+        if item is None:
+            return
+        model_id = item.data(Qt.ItemDataRole.UserRole)
+        model = next(
+            (entry for entry in self.model_catalog if entry["id"] == model_id),
+            None,
+        )
+        if model is None:
+            return
+        if model["target"] == "person":
+            index = self.person_model.findData(model_id)
+            if index >= 0:
+                self.person_model.setCurrentIndex(index)
+            self.tracking_mode.setCurrentIndex(
+                max(0, self.tracking_mode.findData("full_body"))
+            )
+        else:
+            self.tracking_mode.setCurrentIndex(
+                max(0, self.tracking_mode.findData("face"))
+            )
+        self.tabs.setCurrentIndex(0)
+        self.statusBar().showMessage(
+            "Modellauswahl wird beim Speichern der Kamera übernommen",
+            5000,
+        )
+
+    def download_selected_model(self):
+        item = self.model_list.currentItem()
+        if item is None:
+            return
+        model_id = item.data(Qt.ItemDataRole.UserRole)
+        model = next(
+            (entry for entry in self.model_catalog if entry["id"] == model_id),
+            None,
+        )
+        if model is None or model["installed"]:
+            return
+
+        def downloaded(data, error):
+            if error:
+                self.model_detail.setText(error)
+                return
+            self.statusBar().showMessage(
+                f"Modell geladen ({data.get('size_bytes', 0) / 1024 / 1024:.1f} MB)",
+                7000,
+            )
+            self.load_models()
+
+        self.api.request(
+            "POST",
+            f"/api/models/{model_id}/download",
+            {},
+            downloaded,
+        )
+
+    def _inference_device_changed(self, _index):
+        if self.vault_unlocked:
+            self.inference_status.setText(
+                "Änderung noch nicht gespeichert. YuNet für Gesicht/Kopfausrichtung bleibt auf der CPU."
+            )
+
+    def load_inference_devices(self):
+        if not self.vault_unlocked:
+            return
+
+        def finished(data, error):
+            if error:
+                self.inference_status.setText(error)
+                return
+            selected = data.get("selected_device", "cpu")
+            self.inference_device.blockSignals(True)
+            self.inference_device.clear()
+            for device in data.get("devices", []):
+                self.inference_device.addItem(device["name"], device["id"])
+            index = self.inference_device.findData(selected)
+            if index < 0 and selected:
+                self.inference_device.addItem(
+                    f"{selected} · derzeit nicht verfügbar",
+                    selected,
+                )
+                index = self.inference_device.count() - 1
+            self.inference_device.setCurrentIndex(max(0, index))
+            self.inference_device.blockSignals(False)
+            if len(data.get("devices", [])) == 1:
+                self.inference_status.setText(
+                    "Auf diesem Build ist derzeit nur CPU-Inferenz verfügbar."
+                )
+            elif not data.get("selected_available", True):
+                self.inference_status.setText(
+                    "Das gespeicherte Gerät ist nicht verfügbar; wähle ein erkanntes Gerät."
+                )
+            else:
+                self.inference_status.setText(
+                    "Geräteauswahl gilt für die Personenmodelle; die Änderung wird beim nächsten Modelllauf aktiv."
+                )
+
+        self.api.request("GET", "/api/inference", callback=finished)
+
+    def save_inference_device(self):
+        device = self.inference_device.currentData()
+        if not device:
+            return
+        self.api.request(
+            "PUT",
+            "/api/inference",
+            {"device": device},
+            lambda data, error: self._inference_saved(data, error),
+        )
+
+    def _inference_saved(self, data, error):
+        if error:
+            self.inference_status.setText(error)
+            return
+        self.load_inference_devices()
+        self.statusBar().showMessage("Rechengerät gespeichert", 5000)
+
+    def lock_vault(self):
+        def finished(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            self.show_vault(data.get("warning", ""))
+
+        self.api.request(
+            "POST",
+            "/api/vault/lock",
+            {},
+            finished,
+        )
+
+    def change_master_password(self):
+        current = self.master_current.text()
+        new = self.master_new.text()
+        confirmation = self.master_new_confirm.text()
+        if not new:
+            self.statusBar().showMessage("Bitte ein neues Master-Passwort eingeben", 5000)
+            return
+        if new != confirmation:
+            self.statusBar().showMessage("Neue Master-Passwörter stimmen nicht überein", 5000)
+            return
+
+        def finished(_data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+            else:
+                self.master_current.clear()
+                self.master_new.clear()
+                self.master_new_confirm.clear()
+                self.statusBar().showMessage("Master-Passwort geändert", 5000)
+
+        self.api.request(
+            "POST",
+            "/api/vault/change-password",
+            {
+                "current_password": current,
+                "new_password": new,
+                "confirmation": confirmation,
+            },
+            finished,
+        )
+
+    def delete_vault(self):
+        password = self.master_current.text()
+        if not password:
+            password, ok = QInputDialog.getText(
+                self,
+                "Tresor löschen",
+                "Master-Passwort:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                return
+        answer = QMessageBox.question(
+            self,
+            "Tresor dauerhaft löschen",
+            "Tresor und alle gespeicherten Kamera-Einstellungen dauerhaft löschen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        def finished(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+            else:
+                self.master_current.clear()
+                self.show_vault(data.get("warning", "Tresor gelöscht."))
+
+        self.api.request(
+            "POST",
+            "/api/vault/delete",
+            {"master_password": password},
+            finished,
+        )
+
+    def _selected_camera(self):
+        return next(
+            (
+                camera
+                for camera in self.camera_profiles
+                if camera["id"] == self.selected_camera_id
+            ),
+            None,
+        )
+
+    def _update_selected_status(self):
+        camera = self._selected_camera()
+        if camera is None:
+            self.rtsp_status.setText("RTSP: getrennt")
+            self.ptz_status.setText("PTZ: getrennt")
+            self.tracker_status.setText("Tracker: keine Kamera")
+            self.follow_status.setText("Auto-Follow aus")
+            self.follow_button.setEnabled(False)
+            return
+        self.rtsp_status.setText(
+            f"RTSP: {camera['width']}×{camera['height']} · {round(camera['fps'])} fps"
+            if camera.get("connected")
+            else f"RTSP: {camera.get('error') or 'Getrennt'}"
+        )
+        self.ptz_status.setText(
+            "PTZ: verbunden"
+            if camera.get("ptz_connected")
+            else f"PTZ: {camera.get('ptz_error') or 'getrennt'}"
+        )
+        tracker_detail = camera.get("detection_error")
+        if not tracker_detail:
+            tracker_detail = (
+                f"{camera.get('people', 0)} Ziele · "
+                f"{round(camera.get('detection_duration_ms', 0))} ms"
+            )
+        self.tracker_status.setText(f"Tracker: {tracker_detail}")
+        self.follow_status.setText(
+            f"{camera.get('follow_state', 'Auto-Follow aus')} · "
+            f"{camera.get('follow_error', '')}"
+        )
+        self.follow_button.setText(
+            "Auto-Follow pausieren"
+            if camera.get("follow_enabled")
+            else "Auto-Follow starten"
+        )
+        self.follow_button.setEnabled(
+            bool(camera.get("connected") and camera.get("onvif_configured"))
+        )
+
+    def closeEvent(self, event):
+        self.closing.emit()
+        event.accept()

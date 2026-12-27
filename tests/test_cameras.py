@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,40 @@ import app
 
 
 class CameraProfileTests(unittest.TestCase):
+    def test_latest_frame_capture_skips_frames_that_arrive_while_processing(self):
+        class FakeCapture:
+            def __init__(self):
+                self.frame = 0
+                self.stopped = False
+
+            def read(self):
+                time.sleep(0.001)
+                if self.stopped:
+                    return False, None
+                self.frame += 1
+                return True, self.frame
+
+            def isOpened(self):
+                return not self.stopped
+
+            def release(self):
+                self.stopped = True
+
+        capture = FakeCapture()
+        latest = app.LatestFrameCapture(capture)
+        try:
+            time.sleep(0.02)
+            ok, first_frame = latest.read()
+            self.assertTrue(ok)
+            self.assertGreater(first_frame, 1)
+
+            time.sleep(0.01)
+            ok, next_frame = latest.read()
+            self.assertTrue(ok)
+            self.assertGreater(next_frame, first_frame)
+        finally:
+            latest.release()
+
     def test_legacy_camera_settings_migrate_to_an_encrypted_profile_shape(self):
         settings = app.VaultSettings(
             rtsp_url="rtsp://operator:secret@camera/stream",
@@ -55,6 +90,24 @@ class CameraProfileTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             app.CameraProfileInput(name="Kanzel", detection_interval_ms=19)
 
+    def test_target_frame_and_center_tolerance_are_validated(self):
+        profile = app.CameraProfile(
+            id="camera",
+            name="Kanzel",
+            target_frame_height=0.75,
+            center_tolerance_px=180,
+        )
+        self.assertEqual(profile.target_frame_height, 0.75)
+        self.assertEqual(profile.center_tolerance_px, 180)
+        self.assertEqual(
+            app.CameraProfileInput(name="Kanzel", center_tolerance_px=10).center_tolerance_px,
+            10,
+        )
+        with self.assertRaises(ValidationError):
+            app.CameraProfileInput(name="Kanzel", target_frame_height=0.1)
+        with self.assertRaises(ValidationError):
+            app.CameraProfileInput(name="Kanzel", center_tolerance_px=9)
+
     def test_camera_runtime_state_is_independent_and_does_not_expose_secrets(self):
         first = app.CameraRuntime(
             app.CameraProfile(
@@ -93,6 +146,12 @@ class CameraProfileTests(unittest.TestCase):
 
         self.assertTrue(runtime.state.follow_enabled)
         self.assertEqual(runtime.state.follow_state, "Folgt Ziel")
+
+        runtime.update_profile(
+            runtime.get_profile().model_copy(update={"target_frame_height": 0.7})
+        )
+
+        self.assertTrue(runtime.state.follow_enabled)
 
         runtime.update_profile(runtime.get_profile().model_copy(update={"tracking_mode": "face"}))
 
@@ -175,6 +234,28 @@ class CameraProfileTests(unittest.TestCase):
                             listed["cameras"][0]["vmix_fullscreen_input"],
                             "input-full",
                         )
+                        self.assertEqual(
+                            listed["cameras"][0]["target_frame_height"],
+                            0.82,
+                        )
+                        self.assertEqual(
+                            listed["cameras"][0]["center_tolerance_px"],
+                            150,
+                        )
+                        await app.configure_camera_follow(
+                            camera_id,
+                            app.CameraFollowSettings(
+                                target_frame_height=0.75,
+                                center_tolerance_px=180,
+                            ),
+                        )
+                        self.assertEqual(
+                            (
+                                app.get_camera_profile(camera_id).target_frame_height,
+                                app.get_camera_profile(camera_id).center_tolerance_px,
+                            ),
+                            (0.75, 180),
+                        )
                         revealed = await app.reveal_camera_credentials(
                             camera_id,
                             app.VaultPasswordCheck(master_password="test-password"),
@@ -201,6 +282,8 @@ class CameraProfileTests(unittest.TestCase):
                             "rtsp://operator:secret@camera/stream",
                         )
                         self.assertEqual(profile.onvif_password, "private-onvif")
+                        self.assertEqual(profile.target_frame_height, 0.75)
+                        self.assertEqual(profile.center_tolerance_px, 180)
                         await app.delete_camera_credential(
                             camera_id,
                             app.CredentialRemoval(kind="rtsp"),

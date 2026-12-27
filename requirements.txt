@@ -6,3 +6,5 @@ opencv-python==5.1.0.95
 numpy
 onvif-zeep
 cryptography
+onnxruntime>=1.19,<2
+PySide6-Essentials>=6.8,<7

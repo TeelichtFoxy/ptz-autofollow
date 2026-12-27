@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 import sys
 from pathlib import Path
 
@@ -7,23 +8,32 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
 project_root = Path(SPECPATH)
+app_version = os.environ.get("APP_VERSION", "0.0.0").removeprefix("v")
 onvif_datas, onvif_binaries, onvif_hiddenimports = collect_all("onvif")
 wsdl_datas = collect_data_files("wsdl")
 uvicorn_datas, uvicorn_binaries, uvicorn_hiddenimports = collect_all("uvicorn")
 certifi_datas = collect_data_files("certifi")
+onnxruntime_datas, onnxruntime_binaries, onnxruntime_hiddenimports = collect_all(
+    "onnxruntime"
+)
 
 analysis = Analysis(
     [str(project_root / "desktop_launcher.py")],
     pathex=[str(project_root)],
-    binaries=onvif_binaries + uvicorn_binaries,
+    binaries=onvif_binaries + uvicorn_binaries + onnxruntime_binaries,
     datas=[
         (str(project_root / "static"), "static"),
         *certifi_datas,
+        *onnxruntime_datas,
         *onvif_datas,
         *wsdl_datas,
         *uvicorn_datas,
     ],
-    hiddenimports=onvif_hiddenimports + uvicorn_hiddenimports,
+    hiddenimports=(
+        onvif_hiddenimports
+        + uvicorn_hiddenimports
+        + onnxruntime_hiddenimports
+    ),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -66,4 +76,8 @@ if sys.platform == "darwin":
         name="PTZ RTSP Autofollow.app",
         icon=None,
         bundle_identifier="com.teelichtfoxy.ptz-rtsp-autofollow",
+        info_plist={
+            "CFBundleShortVersionString": app_version,
+            "CFBundleVersion": app_version,
+        },
     )

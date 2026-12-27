@@ -21,6 +21,8 @@ jobs:
           - os: macos-15
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
+    env:
+      APP_VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,6 +34,10 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Build application
         run: python -m PyInstaller --clean --noconfirm ptz_autofollow.spec
+      - name: Verify macOS bundle version
+        if: runner.os == 'macOS'
+        run: |
+          python -c "import os, plistlib; from pathlib import Path; info = plistlib.loads(Path('dist/PTZ RTSP Autofollow.app/Contents/Info.plist').read_bytes()); assert info['CFBundleShortVersionString'] == os.environ['APP_VERSION'].removeprefix('v')"
       - name: Verify ONVIF WSDL bundle
         run: |
           python -c "import sys; from pathlib import Path; root = Path('dist/PTZ RTSP Autofollow.app/Contents/Resources') if sys.platform == 'darwin' else Path('dist/PTZ RTSP Autofollow/_internal'); missing = [name for name in ('devicemgmt.wsdl', 'ptz.wsdl') if not (root / 'wsdl' / name).is_file()]; assert not missing, 'missing ONVIF WSDL files: ' + ', '.join(missing)"

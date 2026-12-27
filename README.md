@@ -1,6 +1,36 @@
-# PTZ RTSP Autofollow
+<p align="center">
+  <img src="static/app-icon.svg" alt="PTZ RTSP Autofollow Logo" width="112">
+</p>
 
-Lokale Web-App zur RTSP-Vorschau, lokalen Personen-Erkennung und ONVIF-PTZ-Steuerung.
+<h1 align="center">PTZ RTSP Autofollow</h1>
+
+<p align="center">
+  Native Desktop-App für RTSP-Livebild, lokale Personenerkennung und
+  automatisches ONVIF-PTZ-Tracking.
+</p>
+
+<p align="center">
+  <a href="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/actions/workflows/test.yml">
+    <img alt="Cross-platform tests" src="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/actions/workflows/test.yml/badge.svg">
+  </a>
+  <a href="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest">
+    <img alt="Latest release" src="https://img.shields.io/github/v/release/TeelichtFoxy/ptz-rtsp-autofollow">
+  </a>
+</p>
+
+**PTZ RTSP Autofollow** verbindet lokale Bildverarbeitung mit direkter
+Kamerasteuerung – ohne Browserfenster und ohne Cloud-Erkennung.
+
+- RTSP-Livevorschau und Personenverfolgung mit möglichst wenig zusätzlicher
+  Pufferung
+- ONVIF-PTZ, mehrere Kameraprofile, Presets sowie einstellbare Zielgröße und
+  Zentriertoleranz
+- CPU oder verfügbare ONNX-Runtime-Rechengeräte auswählbar
+- Native Installer für Windows, Apple-Silicon-macOS und Linux
+
+[Downloads](https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest) ·
+[Installation](#plattformen) · [Quellcode starten](#start-aus-dem-quellcode) ·
+[Auto-Follow](#auto-follow-und-ptz)
 
 ## Plattformen
 
@@ -12,9 +42,9 @@ auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-rtsp-autofol
 - Linux (x86_64): `.AppImage`
 
 Installer herunterladen, installieren beziehungsweise starten und
-**PTZ RTSP Autofollow** öffnen. Ein kleines Startfenster startet den lokalen
-Webserver und öffnet anschließend den Browser. Beim Schließen des Startfensters
-wird die App beendet. Der Server lauscht nur auf dem lokalen Rechner.
+**PTZ RTSP Autofollow** öffnen. Die App startet in einem nativen Fenster und
+öffnet keinen externen Browser. Eine lokale API verbindet Oberfläche und
+Kameradienst und lauscht ausschließlich auf dem eigenen Rechner.
 Zu jedem Release gehört `SHA256SUMS` zur Integritätsprüfung der Downloads.
 
 Die Installer enthalten Python und die benötigten Bibliotheken. Erkennungsmodelle
@@ -57,13 +87,15 @@ Anschließend auf allen Plattformen:
 
 ```bash
 python -m pip install -r requirements.txt
-python app.py
+python desktop_launcher.py
 ```
 
-Danach: http://localhost:8765
+Der native Start verwendet kein Browserfenster. Für den Web-Entwicklungsmodus
+kann weiterhin `python app.py` gestartet und anschließend
+`http://localhost:8765` geöffnet werden.
 
 RTSP/ONVIF, Erkennungsziel (Ganzkörper, Oberkörper oder Gesicht) und
-Erkennungsintervall (20 bis 5000 ms) lassen sich in der Web-Oberfläche
+Erkennungsintervall (20 bis 5000 ms) lassen sich in der nativen Oberfläche
 konfigurieren. Die Erkennungsmodelle werden bei erster Verwendung mit
 SHA-256-Prüfung heruntergeladen und in einem plattformgerechten lokalen Cache
 gespeichert. Für Personen sind YOLO11n und MediaPipe Person auswählbar;
@@ -74,13 +106,27 @@ einen Erkennungsdienst übertragen.
 
 Bis zu acht Kameras lassen sich als getrennte Profile im verschlüsselten
 Tresor speichern. Das Raster zeigt alle konfigurierten Livebilder gleichzeitig;
-Erkennung, Follow-Zone, ONVIF/PTZ und Presets werden pro Kamera verwaltet.
+Erkennung, Zielrahmen, Zentriertoleranz, ONVIF/PTZ und Presets werden pro Kamera
+verwaltet.
 Die Modellerkennung wird zwischen Kameras geteilt und nacheinander ausgeführt.
 Bei vielen oder hochauflösenden Streams kann deshalb der tatsächlich gemessene
 Erkennungsabstand größer als das eingestellte Intervall sein.
 Das Intervall ist die Mindestpause zwischen Inferenzläufen, keine Garantie für
 eine Ende-zu-Ende-Latenz von 20 ms; Modelllaufzeit, Kamerabildrate und
 RTSP-Pufferung begrenzen die erreichbare Reaktionszeit.
+Der RTSP-Leser hält den Stream kontinuierlich aktuell und die Verarbeitung
+verwendet jeweils das neueste Bild statt einen Rückstand abzuarbeiten. Die
+native Vorschau wird mit bis zu 20 Bildern pro Sekunde aktualisiert und direkt
+aus Bilddaten dargestellt, ohne MJPEG-Encoding oder Browser-Dekodierung. Für möglichst
+geringe Latenz sollten Kamera und Rechner per Kabel verbunden sein; in der
+Kamera helfen H.264 ohne B-Frames, eine kurze GOP und deaktivierte
+„Smart Codec“-/Extra-Puffer-Funktionen. Kamera-interne Puffer bleiben
+außerhalb des Einflusses der App.
+Die Leistungseinstellungen bieten CPU und verfügbare ONNX-Runtime-Anbieter an,
+zum Beispiel Apple GPU/Neural Engine über Core ML, CUDA-Geräte oder DirectML.
+Welche Auswahl erscheint, hängt von Runtime, Treibern und GPU ab. YuNet für
+Gesicht/Kopfausrichtung läuft derzeit auf der CPU. Die Anzeige „App-intern ab
+Decoder“ misst nicht die Kamera- oder Netzwerkpufferung.
 
 ## vMix Auto-Director
 
@@ -129,12 +175,19 @@ Alte Einstellungen aus der früheren Browser-Speicherung werden beim Einrichten
 oder Entsperren einmalig in den Tresor übernommen und anschließend aus dem
 Browserprofil entfernt.
 
+## Auto-Follow und PTZ
+
 Für Auto-Follow im Videobild eine Person anklicken. Die PTZ-Bewegung startet
-erst nach manuellem Aktivieren. Das rote Rechteck begrenzt den Bildbereich, in
-dem das erkannte Ziel gehalten wird; wenn es nicht hineinpasst, zoomt die
-Kamera vorsichtig heraus. Manuelle PTZ-Tasten pausieren Auto-Follow. ONVIF-
-Presets lassen sich speichern, anfahren und als Rückkehrpunkt bei Zielverlust
-verwenden.
+erst nach manuellem Aktivieren. In der 16:9-Silhouettenvorschau umrahmt ein
+roter, mittig fixierter Zielrahmen die gewünschte Personengröße. Seine vier
+Kanten lassen sich ziehen; das Höhen-Breiten-Verhältnis bleibt 2:1. Das orange
+Quadrat markiert die zentrierte Toleranz von 10 bis 200 Quellbildpixeln. Der
+Anker ist immer die Mitte der erkannten Person und kann nicht verschoben werden.
+Verlässt dieser Mittelpunkt das orange Quadrat, steuert die Kamera zurück zur
+Bildmitte. Der Zoom passt die erkannte Box an den roten Zielrahmen an und
+korrigiert sowohl zu große als auch zu kleine Motive. Manuelle PTZ-Tasten
+pausieren Auto-Follow. ONVIF-Presets lassen sich speichern, anfahren und als
+Rückkehrpunkt bei Zielverlust verwenden.
 
 Alternativ kann der RTSP-Stream beim Start über `RTSP_URL` gesetzt werden.
 In macOS/Linux:
@@ -152,6 +205,14 @@ python app.py
 
 ONVIF-Daten können ebenfalls über die Oberfläche oder Umgebungsvariablen
 (`ONVIF_HOST`, `ONVIF_PORT`, `ONVIF_USERNAME`, `ONVIF_PASSWORD`) gesetzt werden.
+
+## Lizenz
+
+Der eigene Projektcode steht unter der [MIT-Lizenz](LICENSE). Das erlaubt auch
+kommerzielle Nutzung und Weiterverkauf, sofern der Copyright- und Lizenzhinweis
+beibehalten wird. Drittkomponenten und Modellgewichte sind davon nicht umfasst
+und können eigene Bedingungen haben; siehe die jeweiligen Upstream-Lizenzen
+weiter oben.
 
 Die App bindet sich standardmäßig nur an `127.0.0.1`. Das Tresor-Master-
 Passwort ist keine Web-Anmeldung und schützt nicht alle API-Aufrufe, sobald
