@@ -65,7 +65,7 @@ class PackagingResourceTests(unittest.TestCase):
             80,
             "operator",
             "test-secret",
-            wsdl_dir="/bundle/wsdl",
+            wsdl_dir=str(Path("/bundle/wsdl")),
         )
 
 
