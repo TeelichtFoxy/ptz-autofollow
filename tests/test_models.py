@@ -1,4 +1,10 @@
+import hashlib
+import io
+import ssl
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from pydantic import ValidationError
@@ -59,6 +65,31 @@ class ModelCatalogTests(unittest.TestCase):
         )
         with self.assertRaises(ValidationError):
             app.CameraConfig(person_model_id="untrusted_download")
+
+
+class ModelDownloadTests(unittest.TestCase):
+    def test_download_uses_verified_context_with_bundled_ca_roots(self):
+        contents = b"test model"
+        model = {
+            "filename": "model.onnx",
+            "url": "https://example.com/model.onnx",
+            "sha256": hashlib.sha256(contents).hexdigest(),
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(app, "MODEL_DIR", Path(directory)),
+            patch.dict(app.MODEL_CATALOG, {"yolo11n": model}),
+            patch("app.urllib.request.urlopen") as urlopen,
+        ):
+            urlopen.return_value.__enter__.return_value = io.BytesIO(contents)
+
+            model_path = app.load_model_file("yolo11n")
+
+            context = urlopen.call_args.kwargs["context"]
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.get_ca_certs())
+            self.assertEqual(model_path.read_bytes(), contents)
 
 
 if __name__ == "__main__":

@@ -3,12 +3,13 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
 project_root = Path(SPECPATH)
 onvif_datas, onvif_binaries, onvif_hiddenimports = collect_all("onvif")
 uvicorn_datas, uvicorn_binaries, uvicorn_hiddenimports = collect_all("uvicorn")
+certifi_datas = collect_data_files("certifi")
 
 analysis = Analysis(
     [str(project_root / "desktop_launcher.py")],
@@ -16,6 +17,7 @@ analysis = Analysis(
     binaries=onvif_binaries + uvicorn_binaries,
     datas=[
         (str(project_root / "static"), "static"),
+        *certifi_datas,
         *onvif_datas,
         *uvicorn_datas,
     ],

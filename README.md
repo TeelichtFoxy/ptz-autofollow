@@ -8,7 +8,7 @@ Die App läuft unter Windows, macOS und Linux. Vorgefertigte Installer gibt es
 auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest):
 
 - Windows 10/11 (64 Bit): Setup-`.exe`
-- macOS (Intel und Apple Silicon): jeweils eine `.dmg`
+- macOS (Apple Silicon, ARM64): `.dmg` (Intel-Macs werden nicht unterstützt)
 - Linux (x86_64): `.AppImage`
 
 Installer herunterladen, installieren beziehungsweise starten und

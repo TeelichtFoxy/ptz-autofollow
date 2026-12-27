@@ -1530,7 +1530,7 @@
             return camera;
           });
           maxCameras = result.max_cameras;
-          if (!cameraFor(selectedCameraId)) {
+          if (selectedCameraId && !cameraFor(selectedCameraId)) {
             await selectCamera(cameraProfiles[0]?.id || "");
           }
           renderCameraGrid();

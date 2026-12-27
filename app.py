@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import ssl
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+import certifi
 import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -108,6 +110,12 @@ def resource_path(relative_path: str) -> Path:
             raise RuntimeError("PyInstaller bundle path is unavailable")
         resource_root = Path(bundle_root)
     return resource_root / relative_path
+
+
+def create_model_download_ssl_context():
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 class CameraConfig(BaseModel):
@@ -1293,7 +1301,11 @@ def load_model_file(model_id):
             model["url"],
             headers={"User-Agent": "PTZ-RTSP-Autofollow/1.0"},
         )
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(
+            request,
+            timeout=60,
+            context=create_model_download_ssl_context(),
+        ) as response:
             digest = hashlib.sha256()
             with temporary_path.open("wb") as output:
                 while chunk := response.read(1024 * 1024):

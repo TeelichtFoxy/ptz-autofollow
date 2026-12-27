@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
 pydantic
+certifi
 opencv-python==5.1.0.95
 numpy
 onvif-zeep
