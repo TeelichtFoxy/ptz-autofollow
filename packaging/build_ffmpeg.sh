@@ -37,6 +37,7 @@ fi
 
 tar -xf "$work/ffmpeg.tar.xz" -C "$work"
 tar -xzf "$work/srt.tar.gz" -C "$work"
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$openssl_root/lib/pkgconfig"
 cmake -S "$work/srt-1.5.7" -B "$work/srt-build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" \
@@ -45,7 +46,6 @@ cmake -S "$work/srt-1.5.7" -B "$work/srt-build" \
 cmake --build "$work/srt-build" --parallel 4
 cmake --install "$work/srt-build"
 
-export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$openssl_root/lib/pkgconfig"
 (
     cd "$work/ffmpeg-9.1"
     ./configure \
