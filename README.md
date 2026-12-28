@@ -5,7 +5,7 @@
 <h1 align="center">PTZ Autofollow</h1>
 
 <p align="center">
-  Native Desktop-App für RTSP-Livebild, lokale Personenerkennung und
+  Native Desktop-App für Netzwerk-Livebilder, lokale Personenerkennung und
   automatisches ONVIF-PTZ-Tracking.
 </p>
 
@@ -21,8 +21,8 @@
 **PTZ Autofollow** verbindet lokale Bildverarbeitung mit direkter
 Kamerasteuerung – ohne Browserfenster und ohne Cloud-Erkennung.
 
-- RTSP-Livevorschau und Personenverfolgung mit möglichst wenig zusätzlicher
-  Pufferung
+- Videoeingänge: RTSP, RTMP, SRT, RTP-Multicast sowie MPEG-TS über UDP und TCP
+- H.264- und H.265-Livevorschau und lokale Personenverfolgung
 - ONVIF-PTZ, mehrere Kameraprofile, Presets sowie einstellbare Zielgröße und
   Zentriertoleranz
 - CPU oder verfügbare ONNX-Runtime-Rechengeräte auswählbar
@@ -30,7 +30,10 @@ Kamerasteuerung – ohne Browserfenster und ohne Cloud-Erkennung.
 
 [Downloads](https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest) ·
 [Installation](#plattformen) · [Quellcode starten](#start-aus-dem-quellcode) ·
-[Auto-Follow](#auto-follow-und-ptz)
+[Videoquellen](#videoquellen) · [Auto-Follow](#auto-follow-und-ptz)
+
+Diese README beschreibt den aktuellen Quellcode. Ältere Releases unterstützen
+gegebenenfalls noch nicht alle hier beschriebenen Videoquellen.
 
 ## Plattformen
 
@@ -47,7 +50,8 @@ Installer herunterladen, installieren beziehungsweise starten und
 Kameradienst und lauscht ausschließlich auf dem eigenen Rechner.
 Zu jedem Release gehört `SHA256SUMS` zur Integritätsprüfung der Downloads.
 
-Die Installer enthalten Python und die benötigten Bibliotheken. Erkennungsmodelle
+Die Installer werden mit Python und den benötigten Bibliotheken gebaut; für
+RTMP, SRT und RTP ist ein eigenes FFmpeg-Bundle vorgesehen. Erkennungsmodelle
 werden erst bei ihrer Auswahl heruntergeladen. Tresor und Modelle bleiben im
 Benutzerprofil und werden durch eine Deinstallation nicht automatisch gelöscht.
 Bestehende interne Datei- und Installationsnamen bleiben aus
@@ -92,19 +96,55 @@ python -m pip install -r requirements.txt
 python desktop_launcher.py
 ```
 
+RTSP und MPEG-TS über UDP/TCP verwenden OpenCV. Für RTMP, SRT und RTP wird
+zusätzlich ein FFmpeg mit den entsprechenden Protokollen und den H.264- und
+H.265-Decodern benötigt. Standardmäßig wird `ffmpeg` im Suchpfad verwendet;
+mit `PTZ_FFMPEG` kann der Pfad zur ausführbaren Datei explizit gesetzt werden.
+Für RTMP mit H.265 wird Enhanced-RTMP-Unterstützung benötigt. Nicht jedes
+FFmpeg-Paket enthält SRT.
+
 Der native Start verwendet kein Browserfenster. Für den Web-Entwicklungsmodus
 kann weiterhin `python app.py` gestartet und anschließend
 `http://localhost:8765` geöffnet werden.
 
-RTSP/ONVIF, Erkennungsziel (Ganzkörper, Oberkörper oder Gesicht) und
+Videoquelle, ONVIF, Erkennungsziel (Ganzkörper, Oberkörper oder Gesicht) und
 Erkennungsintervall (20 bis 5000 ms) lassen sich in der nativen Oberfläche
 konfigurieren. Die Erkennungsmodelle werden bei erster Verwendung mit
 SHA-256-Prüfung heruntergeladen und in einem plattformgerechten lokalen Cache
 gespeichert. Für Personen sind YOLO11n und MediaPipe Person auswählbar;
 Gesichter verwenden YuNet. Der durchsuchbare
 Modellkatalog enthält nur geprüfte, kompatible Einträge und lädt keine
-beliebigen Dateien aus dem Internet. Bilder und RTSP-Daten werden nicht an
+beliebigen Dateien aus dem Internet. Bilder und Videodaten werden nicht an
 einen Erkennungsdienst übertragen.
+
+## Videoquellen
+
+Im Kamera-Reiter unter „Videoquelle“ das Protokoll wählen und die Angaben des
+Senders eintragen. Die App verarbeitet Video, keinen Ton. Die Videoquelle und
+enthaltene Zugangsdaten werden im verschlüsselten Tresor gespeichert; beim
+Bearbeiten erhalten leere Felder die gespeicherte Quelle.
+
+| Quelle | Eingaben und Funktion |
+| --- | --- |
+| RTSP | RTSP-URL der Kamera |
+| RTMP | RTMP-URL eines Stream-Servers; H.265 benötigt Enhanced RTMP |
+| SRT | Adresse, Port und Caller- oder Listener-Modus; Stream-ID und Passphrase optional |
+| RTP-Multicast | SDP-Beschreibung des Senders mit Multicast-Adresse, Port, Payload-Typ und Codec |
+| MPEG-TS über UDP | IP-Adresse und Port für Unicast oder Multicast |
+| MPEG-TS über TCP | Host und Port des TCP-Servers |
+
+Im SRT-Caller-Modus verbindet sich die App mit dem Sender beziehungsweise
+Server. Im Listener-Modus bindet sie an die angegebene lokale Adresse und
+wartet auf einen Sender. UDP und RTP öffnen ebenfalls Empfangsports. Diese
+Ports nur in vertrauenswürdigen Netzen freigeben und die Firewall entsprechend
+konfigurieren. Für Multicast müssen Netzwerk und gewählte Schnittstelle die
+Gruppe erreichen können; die Schnittstelle wird derzeit vom System gewählt.
+
+Für RTP die SDP-Datei des Senders in das SDP-Feld kopieren. Der Payload-Typ
+und `H264/90000` beziehungsweise `H265/90000` müssen zum Sender passen.
+Je nach Encoder müssen Codec-Parameter in der SDP stehen oder regelmäßig mit
+Keyframes gesendet werden. Beim Umschalten zwischen Protokollen muss die neue
+Quelle vollständig eingegeben werden.
 
 Bis zu acht Kameras lassen sich als getrennte Profile im verschlüsselten
 Tresor speichern. Das Raster zeigt alle konfigurierten Livebilder gleichzeitig;
@@ -115,8 +155,8 @@ Bei vielen oder hochauflösenden Streams kann deshalb der tatsächlich gemessene
 Erkennungsabstand größer als das eingestellte Intervall sein.
 Das Intervall ist die Mindestpause zwischen Inferenzläufen, keine Garantie für
 eine Ende-zu-Ende-Latenz von 20 ms; Modelllaufzeit, Kamerabildrate und
-RTSP-Pufferung begrenzen die erreichbare Reaktionszeit.
-Der RTSP-Leser hält den Stream kontinuierlich aktuell und die Verarbeitung
+Stream-Pufferung begrenzen die erreichbare Reaktionszeit.
+Der Stream-Leser hält den Stream kontinuierlich aktuell und die Verarbeitung
 verwendet jeweils das neueste Bild statt einen Rückstand abzuarbeiten. Die
 native Vorschau wird mit bis zu 20 Bildern pro Sekunde aktualisiert und direkt
 aus Bilddaten dargestellt, ohne MJPEG-Encoding oder Browser-Dekodierung. Für möglichst
@@ -141,7 +181,7 @@ Der Director ist standardmäßig ausgeschaltet und lässt sich global aktivieren
 
 Die Umschaltverzögerung ist von 50 bis 5000 ms einstellbar. YuNet schätzt
 zusätzlich zur Bildkomposition die horizontale Kopfausrichtung; echte
-Augen-Blickrichtung wird nicht erkannt. Dafür wird kein zweiter RTSP-Stream
+Augen-Blickrichtung wird nicht erkannt. Dafür wird kein zweiter Videostream
 geöffnet, aber die zusätzliche Gesichtserkennung benötigt Rechenzeit. Bei
 aktivem Auto-Director werden die Kopfdaten etwa alle 250 ms pro Kamera
 aktualisiert; die tatsächliche Schnittreaktion kann wegen Inferenz- und
@@ -236,6 +276,11 @@ beibehalten wird. Drittkomponenten und Modellgewichte sind davon nicht umfasst
 und können eigene Bedingungen haben; siehe die jeweiligen Upstream-Lizenzen
 weiter oben.
 
+Die gebündelten FFmpeg-, SRT- und OpenSSL-Komponenten haben eigene Lizenzen.
+Die Installer enthalten deren Lizenzhinweise sowie die verwendeten
+FFmpeg- und SRT-Quellarchive im `ffmpeg`-Verzeichnis. Die Bedingungen des
+Projektcodes ändern diese Drittanbieter-Lizenzen nicht.
+
 Die App bindet sich standardmäßig nur an `127.0.0.1`. Das Tresor-Master-
 Passwort ist keine Web-Anmeldung und schützt nicht alle API-Aufrufe, sobald
 der Tresor entsperrt ist. Für Zugriff aus einem vertrauenswürdigen LAN kann
@@ -261,5 +306,18 @@ Unter Windows PowerShell:
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-Für lokale Installer-Builds zusätzlich `requirements-build.txt` installieren
-und `python -m PyInstaller --clean --noconfirm ptz_autofollow.spec` ausführen.
+Für lokale Installer-Builds zusätzlich `requirements-build.txt`, CMake,
+`pkg-config`, einen C/C++-Compiler, `make` und OpenSSL-Entwicklungsdateien
+installieren. Zuerst das FFmpeg-Bundle bauen:
+
+```bash
+# macOS
+bash packaging/build_ffmpeg.sh "$PWD/build/ffmpeg-bundle" "$(brew --prefix openssl@3)"
+# Linux
+bash packaging/build_ffmpeg.sh "$PWD/build/ffmpeg-bundle" /usr
+# Windows: in einer MSYS2-UCRT64-Shell
+bash packaging/build_ffmpeg.sh "$PWD/build/ffmpeg-bundle" /ucrt64
+```
+
+Danach `python -m PyInstaller --clean --noconfirm ptz_autofollow.spec`
+ausführen. Das Build-Skript lädt und prüft feste FFmpeg- und SRT-Quellarchive.

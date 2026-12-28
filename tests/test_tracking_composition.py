@@ -8,7 +8,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from native_ui import NativeWindow, TrackingCompositionPreview
+from native_ui import NativeWindow, TrackingCompositionPreview, network_stream_url
 
 
 class TrackingCompositionTests(unittest.TestCase):
@@ -132,6 +132,98 @@ class TrackingCompositionTests(unittest.TestCase):
                 (25, 1.5, 0.04),
             )
             self.assertEqual((payload["zoom_pulse_ms"], payload["zoom_pause_ms"]), (300, 700))
+        finally:
+            window.close()
+
+    def test_network_stream_address_validation(self):
+        self.assertEqual(network_stream_url("udp", "239.1.2.3", 1234), "udp://239.1.2.3:1234")
+        self.assertEqual(network_stream_url("tcp", "::1", 8080), "tcp://[::1]:8080")
+        for address, port in (("", 1234), ("host/path", 1234), ("host", 0)):
+            with self.subTest(address=address, port=port), self.assertRaises(ValueError):
+                network_stream_url("udp", address, port)
+
+    def test_network_source_preserves_saved_url_and_requires_address_on_protocol_change(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window.camera_profiles = [{
+                "id": "camera",
+                "name": "Kamera",
+                "rtsp_saved": True,
+                "stream_protocol": "udp",
+            }]
+            window.selected_camera_id = "camera"
+            window._load_selected_camera()
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            self.assertEqual(request.call_args.args[2]["rtsp_url"], "")
+
+            window._credentials_received(
+                {"rtsp_url": "udp://239.1.2.3:1234?fifo_size=10000"}, ""
+            )
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            self.assertEqual(
+                request.call_args.args[2]["rtsp_url"],
+                "udp://239.1.2.3:1234?fifo_size=10000",
+            )
+
+            window.stream_address.clear()
+            window.stream_port.setValue(0)
+            window.stream_type.setCurrentIndex(window.stream_type.findData("tcp"))
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            request.assert_not_called()
+        finally:
+            window.close()
+
+    def test_srt_mode_and_rtp_sdp_are_saved_in_the_encrypted_source_field(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window._load_selected_camera()
+            window.camera_name.setText("Kamera")
+            window.stream_type.setCurrentIndex(window.stream_type.findData("srt"))
+            window.stream_mode.setCurrentIndex(window.stream_mode.findData("listener"))
+            window.stream_address.setText("127.0.0.1")
+            window.stream_port.setValue(9000)
+            window.stream_id.setText("camera/one")
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            self.assertEqual(
+                request.call_args.args[2]["rtsp_url"],
+                "srt://127.0.0.1:9000?mode=listener&streamid=camera%2Fone",
+            )
+            window.stream_type.setCurrentIndex(window.stream_type.findData("sdp"))
+            window.stream_sdp.setPlainText("v=0\ns=Test\n")
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            self.assertEqual(
+                request.call_args.args[2]["rtsp_url"], "sdp://dj0wCnM9VGVzdA=="
+            )
+        finally:
+            window.close()
+
+    def test_srt_mode_change_requires_a_new_address_and_preserves_revealed_options(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window.camera_profiles = [{
+                "id": "camera",
+                "name": "Kamera",
+                "rtsp_saved": True,
+                "stream_protocol": "srt",
+                "stream_mode": "caller",
+            }]
+            window.selected_camera_id = "camera"
+            window._load_selected_camera()
+            window.stream_mode.setCurrentIndex(window.stream_mode.findData("listener"))
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            request.assert_not_called()
+            window.stream_mode.setCurrentIndex(window.stream_mode.findData("caller"))
+            source = "srt://camera:9000?mode=caller&streamid=test&latency=500000"
+            window._credentials_received({"rtsp_url": source}, "")
+            with patch.object(window.api, "request") as request:
+                window.save_camera()
+            self.assertEqual(request.call_args.args[2]["rtsp_url"], source)
         finally:
             window.close()
 

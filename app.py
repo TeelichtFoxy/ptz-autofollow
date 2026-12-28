@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 
 import certifi
 import cv2
@@ -35,6 +36,7 @@ from director import (
     face_frontalness,
     fetch_vmix_status,
 )
+from stream_capture import FFmpegStreamCapture, ffmpeg_path
 
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
@@ -126,6 +128,23 @@ def create_model_download_ssl_context():
     context = ssl.create_default_context()
     context.load_verify_locations(cafile=certifi.where())
     return context
+
+
+def stream_protocol(url):
+    scheme, separator, _ = url.partition("://")
+    if separator and scheme.lower() in {"rtsp", "rtmp", "srt", "sdp", "udp", "tcp"}:
+        return scheme.lower()
+    return "rtsp"
+
+
+def srt_mode(url):
+    if stream_protocol(url) != "srt":
+        return "caller"
+    try:
+        mode = parse_qs(urlsplit(url).query).get("mode", ["caller"])[0]
+    except ValueError:
+        return "caller"
+    return mode if mode in {"caller", "listener"} else "caller"
 
 
 class CameraConfig(BaseModel):
@@ -819,6 +838,8 @@ async def list_cameras():
                 "id": profile.id,
                 "name": profile.name,
                 "rtsp_saved": bool(profile.rtsp_url),
+                "stream_protocol": stream_protocol(profile.rtsp_url),
+                "stream_mode": srt_mode(profile.rtsp_url),
                 "onvif_host": profile.onvif_host,
                 "onvif_port": profile.onvif_port,
                 "onvif_username": profile.onvif_username,
@@ -888,7 +909,7 @@ async def create_camera(config: CameraProfileInput):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     if not config.rtsp_url.strip():
-        raise HTTPException(status_code=422, detail="RTSP-URL darf nicht leer sein")
+        raise HTTPException(status_code=422, detail="Videoquelle darf nicht leer sein")
     if not config.name.strip():
         raise HTTPException(status_code=422, detail="Kameraname darf nicht leer sein")
     profile = CameraProfile(
@@ -2110,11 +2131,14 @@ class LatestFrameCapture:
                     self.sequence += 1
                     self.condition.notify_all()
         except cv2.error:
-            LOGGER.exception("Fehler beim Lesen des RTSP-Streams")
+            LOGGER.exception("Fehler beim Lesen des Videostreams")
         finally:
-            with self.condition:
-                self.failed = True
-                self.condition.notify_all()
+            try:
+                self.capture.release()
+            finally:
+                with self.condition:
+                    self.failed = True
+                    self.condition.notify_all()
 
     def read(self):
         ok, frame, _ = self.read_with_timestamp()
@@ -2136,13 +2160,12 @@ class LatestFrameCapture:
             return True, self.latest_frame, self.latest_received_at
 
     def isOpened(self):
-        return not self.stop_event.is_set() and self.capture.isOpened()
+        return not self.stop_event.is_set() and not self.failed
 
     def release(self):
         with self.release_lock:
             if not self.stop_event.is_set():
                 self.stop_event.set()
-                self.capture.release()
                 with self.condition:
                     self.condition.notify_all()
         if self.thread is not threading.current_thread():
@@ -2426,18 +2449,27 @@ class CameraRuntime:
 
     def open_capture(self, url):
         if not url:
-            self.update_state(connected=False, error="RTSP-URL nicht konfiguriert")
+            self.update_state(connected=False, error="Videoquelle nicht konfiguriert")
             return None
+        if stream_protocol(url) in {"rtmp", "srt", "sdp"}:
+            try:
+                new_capture = FFmpegStreamCapture(ffmpeg_path(resource_path), url)
+            except (RuntimeError, ValueError) as exc:
+                LOGGER.error("Videoverbindung konnte nicht gestartet werden: %s", exc)
+                self.update_state(connected=False, error=str(exc))
+                return None
+            self.update_state(connected=False, fps=0, error="Warte auf Videostream")
+            return new_capture
         try:
             new_capture = create_rtsp_capture(url)
         except cv2.error as exc:
-            LOGGER.exception("RTSP-Verbindung konnte nicht geöffnet werden")
+            LOGGER.exception("Videoverbindung konnte nicht geöffnet werden")
             self.update_state(connected=False, error=str(exc))
             return None
         new_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not new_capture.isOpened():
             new_capture.release()
-            self.update_state(connected=False, error="RTSP-Verbindung fehlgeschlagen")
+            self.update_state(connected=False, error="Videoverbindung fehlgeschlagen")
             return None
         self.update_state(
             connected=True,
@@ -2476,7 +2508,7 @@ class CameraRuntime:
                 next_detection_at = 0
                 previous_detection_at = 0
             if not profile.rtsp_url:
-                self.update_state(connected=False, error="RTSP-URL nicht konfiguriert")
+                self.update_state(connected=False, error="Videoquelle nicht konfiguriert")
                 time.sleep(0.5)
                 continue
             with self.capture_lock:
@@ -2495,10 +2527,12 @@ class CameraRuntime:
                 time.sleep(0.1)
                 continue
             ok, frame, frame_received_at = current_capture.read_with_timestamp()
+            if ok is None:
+                continue
             if not ok:
                 self.update_state(
                     connected=False,
-                    error="Stream unterbrochen",
+                    error=getattr(current_capture, "error", "") or "Stream unterbrochen",
                     targets=[],
                     people=0,
                     detection_duration_ms=0,
@@ -2519,6 +2553,15 @@ class CameraRuntime:
                 reconnect_at = time.time() + 2
                 continue
 
+            if isinstance(current_capture, FFmpegStreamCapture):
+                height, width = frame.shape[:2]
+                self.update_state(
+                    connected=True,
+                    width=width,
+                    height=height,
+                    fps=current_capture.fps,
+                    error="",
+                )
             now = time.monotonic()
             if director_runtime.is_enabled():
                 if now >= next_director_frame_at:

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -13,6 +14,35 @@ import app
 
 
 class CameraProfileTests(unittest.TestCase):
+    def test_latest_frame_capture_releases_on_reader_thread_after_read_returns(self):
+        class BlockingCapture:
+            def __init__(self):
+                self.reading = threading.Event()
+                self.unblock = threading.Event()
+                self.released = threading.Event()
+                self.released_during_read = False
+
+            def read(self):
+                self.reading.set()
+                self.unblock.wait(timeout=2)
+                self.reading.clear()
+                return False, None
+
+            def release(self):
+                self.released_during_read = self.reading.is_set()
+                self.released.set()
+
+        capture = BlockingCapture()
+        latest = app.LatestFrameCapture(capture)
+        self.assertTrue(capture.reading.wait(timeout=1))
+        releasing = threading.Thread(target=latest.release)
+        releasing.start()
+        self.assertFalse(capture.released.wait(timeout=0.05))
+        capture.unblock.set()
+        releasing.join(timeout=2)
+        self.assertTrue(capture.released.wait(timeout=1))
+        self.assertFalse(capture.released_during_read)
+
     def test_latest_frame_capture_skips_frames_that_arrive_while_processing(self):
         class FakeCapture:
             def __init__(self):
@@ -60,6 +90,20 @@ class CameraProfileTests(unittest.TestCase):
         self.assertEqual(settings.cameras[0].rtsp_url, settings.rtsp_url)
         self.assertEqual(settings.cameras[0].onvif_password, settings.onvif_password)
         self.assertEqual(settings.cameras[0].tracking_mode, "upper_body")
+
+    def test_video_protocol_is_derived_from_existing_stream_url(self):
+        for url, expected in (
+            ("rtsp://operator:secret@camera/stream", "rtsp"),
+            ("rtmp://camera/live", "rtmp"),
+            ("srt://camera:1234?mode=listener", "srt"),
+            ("sdp://dj0w", "sdp"),
+            ("udp://239.1.2.3:1234", "udp"),
+            ("tcp://camera:1234", "tcp"),
+        ):
+            with self.subTest(protocol=expected):
+                self.assertEqual(app.stream_protocol(url), expected)
+        self.assertEqual(app.srt_mode("srt://camera:1234?mode=listener"), "listener")
+        self.assertEqual(app.srt_mode("srt://camera:1234"), "caller")
 
     def test_camera_limit_is_enforced_by_vault_validation(self):
         profiles = [
@@ -324,6 +368,27 @@ class CameraProfileTests(unittest.TestCase):
                             (25, 1.5, 0.04),
                         )
                         self.assertEqual((listed["zoom_pulse_ms"], listed["zoom_pause_ms"]), (300, 700))
+                        await app.update_camera(
+                            camera_id,
+                            app.CameraProfileInput(
+                                name="Kanzel links",
+                                rtsp_url="udp://239.1.2.3:1234",
+                                onvif_host="camera.local",
+                                vmix_fullscreen_input="input-full",
+                                vmix_presentation_input="input-presentation",
+                            ),
+                        )
+                        listed = (await app.list_cameras())["cameras"][0]
+                        self.assertEqual(listed["stream_protocol"], "udp")
+                        self.assertNotIn("rtsp_url", listed)
+                        await app.update_camera(
+                            camera_id,
+                            app.CameraProfileInput(name="Kanzel links"),
+                        )
+                        self.assertEqual(
+                            app.get_camera_profile(camera_id).rtsp_url,
+                            "udp://239.1.2.3:1234",
+                        )
                         await app.delete_camera_credential(
                             camera_id,
                             app.CredentialRemoval(kind="rtsp"),

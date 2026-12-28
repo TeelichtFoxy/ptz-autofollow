@@ -1,7 +1,12 @@
+import base64
+import binascii
+import ipaddress
 import json
+import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtCore import QPointF, QRect, QRectF
@@ -23,6 +28,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -32,6 +38,22 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from stream_capture import MAX_SDP_BYTES
+
+
+def network_stream_url(protocol, address, port):
+    address = address.strip()
+    if protocol not in {"udp", "tcp", "srt"} or not address or not 1 <= port <= 65535:
+        raise ValueError("Adresse und gültigen Port für den Stream eingeben")
+    try:
+        ip = ipaddress.ip_address(address.strip("[]"))
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", address):
+            raise ValueError("Ungültige Stream-Adresse") from None
+        host = address
+    else:
+        host = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"{protocol}://{host}:{port}"
 
 
 class ApiClient:
@@ -138,9 +160,9 @@ class CameraTile(QWidget):
         else:
             self.image_rect = None
             message = self.camera.get("error") or (
-                "RTSP verbindet …"
+                "Stream verbindet …"
                 if self.camera.get("rtsp_configured")
-                else "Kein RTSP-Stream konfiguriert"
+                else "Kein Stream konfiguriert"
             )
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, message)
 
@@ -490,7 +512,7 @@ class NativeWindow(QMainWindow):
         title.setStyleSheet("font-size: 20px; font-weight: 600")
         header.addWidget(title)
         header.addStretch()
-        self.rtsp_status = QLabel("RTSP: getrennt")
+        self.rtsp_status = QLabel("Stream: getrennt")
         self.ptz_status = QLabel("PTZ: getrennt")
         self.tracker_status = QLabel("Tracker: wartet")
         for label in (self.rtsp_status, self.ptz_status, self.tracker_status):
@@ -534,8 +556,32 @@ class NativeWindow(QMainWindow):
         form_widget = QWidget()
         form = QFormLayout(form_widget)
         self.camera_name = QLineEdit()
+        self.stream_type = QComboBox()
+        self.stream_type.addItem("RTSP", "rtsp")
+        self.stream_type.addItem("RTMP", "rtmp")
+        self.stream_type.addItem("SRT", "srt")
+        self.stream_type.addItem("RTP (SDP)", "sdp")
+        self.stream_type.addItem("MPEG-TS über UDP", "udp")
+        self.stream_type.addItem("MPEG-TS über TCP", "tcp")
+        self.stream_type.currentIndexChanged.connect(self._stream_type_changed)
+        self._revealed_network_stream = None
         self.rtsp_url = QLineEdit()
         self.rtsp_url.setPlaceholderText("Leer lassen, um die gespeicherte URL beizubehalten")
+        self.stream_address = QLineEdit()
+        self.stream_address.setPlaceholderText("IP-Adresse oder Hostname")
+        self.stream_port = QSpinBox()
+        self.stream_port.setRange(0, 65535)
+        self.stream_port.setSpecialValueText("Port auswählen")
+        self.stream_mode = QComboBox()
+        self.stream_mode.addItem("Caller (verbinden)", "caller")
+        self.stream_mode.addItem("Listener (warten)", "listener")
+        self.stream_id = QLineEdit()
+        self.stream_passphrase = QLineEdit()
+        self.stream_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.stream_passphrase.setPlaceholderText("Optional")
+        self.stream_sdp = QPlainTextEdit()
+        self.stream_sdp.setPlaceholderText("SDP-Beschreibung des RTP-Senders einfügen")
+        self.stream_sdp.setMaximumHeight(120)
         self.onvif_host = QLineEdit()
         self.onvif_port = QSpinBox()
         self.onvif_port.setRange(1, 65535)
@@ -562,7 +608,14 @@ class NativeWindow(QMainWindow):
 
         for label, widget in (
             ("Kameraname", self.camera_name),
-            ("RTSP-URL", self.rtsp_url),
+            ("Videoquelle", self.stream_type),
+            ("Stream-URL", self.rtsp_url),
+            ("Stream-Adresse", self.stream_address),
+            ("Stream-Port", self.stream_port),
+            ("SRT-Modus", self.stream_mode),
+            ("SRT Stream-ID", self.stream_id),
+            ("SRT Passphrase", self.stream_passphrase),
+            ("RTP-SDP", self.stream_sdp),
             ("ONVIF Host", self.onvif_host),
             ("ONVIF Port", self.onvif_port),
             ("Benutzer", self.onvif_username),
@@ -574,6 +627,8 @@ class NativeWindow(QMainWindow):
             ("vMix Presentation-Input", self.presentation_input),
         ):
             form.addRow(label, widget)
+        self.stream_form = form
+        self._stream_type_changed()
         layout.addWidget(scrollable(form_widget), 1)
 
         actions = QGridLayout()
@@ -583,7 +638,7 @@ class NativeWindow(QMainWindow):
         self.delete_camera_button.clicked.connect(self.delete_camera)
         reveal = QPushButton("Zugangsdaten anzeigen")
         reveal.clicked.connect(self.reveal_camera_credentials)
-        delete_rtsp = QPushButton("RTSP löschen")
+        delete_rtsp = QPushButton("Videoquelle löschen")
         delete_rtsp.clicked.connect(lambda: self.delete_camera_credential("rtsp"))
         delete_password = QPushButton("ONVIF-Passwort löschen")
         delete_password.clicked.connect(lambda: self.delete_camera_credential("onvif"))
@@ -1009,12 +1064,34 @@ class NativeWindow(QMainWindow):
         if camera_id:
             self.load_presets()
 
+    def _stream_type_changed(self, *_args):
+        protocol = self.stream_type.currentData()
+        for widget, visible in (
+            (self.rtsp_url, protocol in {"rtsp", "rtmp"}),
+            (self.stream_address, protocol in {"udp", "tcp", "srt"}),
+            (self.stream_port, protocol in {"udp", "tcp", "srt"}),
+            (self.stream_mode, protocol == "srt"),
+            (self.stream_id, protocol == "srt"),
+            (self.stream_passphrase, protocol == "srt"),
+            (self.stream_sdp, protocol == "sdp"),
+        ):
+            widget.setVisible(visible)
+            self.stream_form.labelForField(widget).setVisible(visible)
+
     def _load_selected_camera(self):
         camera = self._selected_camera()
         self._loading_camera = True
+        self._revealed_network_stream = None
+        self.stream_address.clear()
+        self.stream_port.setValue(0)
+        self.stream_mode.setCurrentIndex(0)
+        self.stream_id.clear()
+        self.stream_passphrase.clear()
+        self.stream_sdp.clear()
         if camera is None:
             self.camera_name.clear()
             self.rtsp_url.clear()
+            self.stream_type.setCurrentIndex(0)
             self.onvif_host.clear()
             self.onvif_port.setValue(80)
             self.onvif_username.clear()
@@ -1028,6 +1105,12 @@ class NativeWindow(QMainWindow):
             self._load_follow_form({})
             return
         self.camera_name.setText(camera.get("name", ""))
+        self.stream_type.setCurrentIndex(
+            max(0, self.stream_type.findData(camera.get("stream_protocol", "rtsp")))
+        )
+        self.stream_mode.setCurrentIndex(
+            max(0, self.stream_mode.findData(camera.get("stream_mode", "caller")))
+        )
         self.rtsp_url.clear()
         self.rtsp_url.setPlaceholderText(
             "Gespeichert · leer lassen zum Beibehalten"
@@ -1077,9 +1160,63 @@ class NativeWindow(QMainWindow):
         self.statusBar().showMessage("Neue Kamera hinzufügen", 4000)
 
     def save_camera(self):
+        camera = self._selected_camera()
+        protocol = self.stream_type.currentData()
+        if protocol in {"rtsp", "rtmp"}:
+            stream_url = self.rtsp_url.text().strip()
+            if stream_url and protocol == "rtmp" and not stream_url.startswith("rtmp://"):
+                self.statusBar().showMessage("Eine RTMP-URL eingeben", 8000)
+                return
+        elif protocol == "sdp":
+            sdp = self.stream_sdp.toPlainText().strip().encode("utf-8")
+            if len(sdp) > MAX_SDP_BYTES or b"\x00" in sdp:
+                self.statusBar().showMessage("RTP-SDP ist ungültig oder zu groß", 8000)
+                return
+            stream_url = "sdp://" + base64.b64encode(sdp).decode("ascii") if sdp else ""
+        elif (
+            self.stream_address.text().strip()
+            or self.stream_port.value()
+            or (protocol == "srt" and (self.stream_id.text() or self.stream_passphrase.text()))
+        ):
+            try:
+                stream_url = network_stream_url(
+                    protocol, self.stream_address.text(), self.stream_port.value()
+                )
+            except ValueError as exc:
+                self.statusBar().showMessage(str(exc), 8000)
+                return
+            if protocol == "srt":
+                options = {"mode": self.stream_mode.currentData()}
+                if self.stream_id.text():
+                    options["streamid"] = self.stream_id.text()
+                if self.stream_passphrase.text():
+                    options["passphrase"] = self.stream_passphrase.text()
+                stream_url += "?" + urlencode(options)
+            if self._revealed_network_stream:
+                original_url, original_base = self._revealed_network_stream
+                if stream_url == original_base:
+                    stream_url = original_url
+        else:
+            stream_url = ""
+        if (
+            not stream_url
+            and camera
+            and camera.get("rtsp_saved")
+            and (
+                protocol != camera.get("stream_protocol", "rtsp")
+                or (
+                    protocol == "srt"
+                    and self.stream_mode.currentData() != camera.get("stream_mode", "caller")
+                )
+            )
+        ):
+            self.statusBar().showMessage(
+                "Für das neue Protokoll die Videoquelle eingeben", 8000
+            )
+            return
         payload = {
             "name": self.camera_name.text().strip(),
-            "rtsp_url": self.rtsp_url.text().strip(),
+            "rtsp_url": stream_url,
             "onvif_host": self.onvif_host.text().strip(),
             "onvif_port": self.onvif_port.value(),
             "onvif_username": self.onvif_username.text().strip(),
@@ -1105,6 +1242,12 @@ class NativeWindow(QMainWindow):
             if data.get("id"):
                 self.selected_camera_id = data["id"]
             self.rtsp_url.clear()
+            self.stream_address.clear()
+            self.stream_port.setValue(0)
+            self.stream_id.clear()
+            self.stream_passphrase.clear()
+            self.stream_sdp.clear()
+            self._revealed_network_stream = None
             self.onvif_password.clear()
             self.refresh_status()
             self.statusBar().showMessage("Kamera gespeichert", 5000)
@@ -1160,14 +1303,63 @@ class NativeWindow(QMainWindow):
         if error:
             self.statusBar().showMessage(error, 8000)
             return
-        self.rtsp_url.setText(data.get("rtsp_url", ""))
+        url = data.get("rtsp_url", "")
+        protocol = self.stream_type.currentData()
+        camera = self._selected_camera()
+        if url and camera and protocol != camera.get("stream_protocol", "rtsp"):
+            self.statusBar().showMessage(
+                "Zum Anzeigen zuerst das gespeicherte Protokoll wählen", 8000
+            )
+            return
+        if url and protocol == "sdp":
+            try:
+                data_bytes = base64.b64decode(url[6:], validate=True)
+                text = data_bytes.decode("utf-8")
+                if not url.startswith("sdp://") or len(data_bytes) > MAX_SDP_BYTES:
+                    raise ValueError("Ungültiges RTP-SDP")
+            except (ValueError, UnicodeDecodeError, binascii.Error):
+                self.statusBar().showMessage("Gespeicherte RTP-SDP ist ungültig", 8000)
+                return
+            self.stream_sdp.setPlainText(text)
+        elif url:
+            try:
+                parts = urlsplit(url)
+                if protocol != "rtsp" and parts.scheme != protocol:
+                    raise ValueError("Protokoll stimmt nicht mit gespeicherter Quelle überein")
+                if protocol in {"udp", "tcp", "srt"}:
+                    base = network_stream_url(
+                        protocol, parts.hostname or "", parts.port or 0
+                    )
+                    if protocol == "srt":
+                        options = parse_qs(parts.query, keep_blank_values=True)
+                        mode = options.get("mode", ["caller"])[0]
+                        self.stream_mode.setCurrentIndex(
+                            max(0, self.stream_mode.findData(mode))
+                        )
+                        self.stream_id.setText(options.get("streamid", [""])[0])
+                        self.stream_passphrase.setText(options.get("passphrase", [""])[0])
+                        params = {"mode": mode}
+                        if self.stream_id.text():
+                            params["streamid"] = self.stream_id.text()
+                        if self.stream_passphrase.text():
+                            params["passphrase"] = self.stream_passphrase.text()
+                        base += "?" + urlencode(params)
+            except ValueError:
+                self.statusBar().showMessage("Gespeicherte Stream-Adresse ist ungültig", 8000)
+                return
+        if protocol in {"udp", "tcp", "srt"} and url:
+            self.stream_address.setText(parts.hostname or "")
+            self.stream_port.setValue(parts.port or 0)
+            self._revealed_network_stream = (url, base)
+        elif protocol != "sdp":
+            self.rtsp_url.setText(url)
         self.onvif_password.setText(data.get("onvif_password", ""))
         self.statusBar().showMessage("Zugangsdaten nur für diese Sitzung angezeigt", 5000)
 
     def delete_camera_credential(self, kind):
         if not self.selected_camera_id:
             return
-        label = "RTSP-URL" if kind == "rtsp" else "ONVIF-Passwort"
+        label = "Videoquelle" if kind == "rtsp" else "ONVIF-Passwort"
         answer = QMessageBox.question(
             self,
             f"{label} löschen",
@@ -1189,6 +1381,13 @@ class NativeWindow(QMainWindow):
             self.statusBar().showMessage(error, 8000)
             return
         (self.rtsp_url if kind == "rtsp" else self.onvif_password).clear()
+        if kind == "rtsp":
+            self.stream_address.clear()
+            self.stream_port.setValue(0)
+            self.stream_id.clear()
+            self.stream_passphrase.clear()
+            self.stream_sdp.clear()
+            self._revealed_network_stream = None
         self.refresh_status()
 
     def _follow_values(self):
@@ -1737,16 +1936,16 @@ class NativeWindow(QMainWindow):
     def _update_selected_status(self):
         camera = self._selected_camera()
         if camera is None:
-            self.rtsp_status.setText("RTSP: getrennt")
+            self.rtsp_status.setText("Stream: getrennt")
             self.ptz_status.setText("PTZ: getrennt")
             self.tracker_status.setText("Tracker: keine Kamera")
             self.follow_status.setText("Auto-Follow aus")
             self.follow_button.setEnabled(False)
             return
         self.rtsp_status.setText(
-            f"RTSP: {camera['width']}×{camera['height']} · {round(camera['fps'])} fps"
+            f"Stream: {camera['width']}×{camera['height']} · {round(camera['fps'])} fps"
             if camera.get("connected")
-            else f"RTSP: {camera.get('error') or 'Getrennt'}"
+            else f"Stream: {camera.get('error') or 'Getrennt'}"
         )
         self.ptz_status.setText(
             "PTZ: verbunden"
