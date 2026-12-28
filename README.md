@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="static/app-icon.svg" alt="PTZ RTSP Autofollow Logo" width="112">
+  <img src="static/app-icon.svg" alt="PTZ Autofollow Logo" width="112">
 </p>
 
-<h1 align="center">PTZ RTSP Autofollow</h1>
+<h1 align="center">PTZ Autofollow</h1>
 
 <p align="center">
   Native Desktop-App für RTSP-Livebild, lokale Personenerkennung und
@@ -10,15 +10,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/actions/workflows/test.yml">
-    <img alt="Cross-platform tests" src="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/actions/workflows/test.yml/badge.svg">
+  <a href="https://github.com/TeelichtFoxy/ptz-autofollow/actions/workflows/test.yml">
+    <img alt="Cross-platform tests" src="https://github.com/TeelichtFoxy/ptz-autofollow/actions/workflows/test.yml/badge.svg">
   </a>
-  <a href="https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest">
-    <img alt="Latest release" src="https://img.shields.io/github/v/release/TeelichtFoxy/ptz-rtsp-autofollow">
+  <a href="https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest">
+    <img alt="Latest release" src="https://img.shields.io/github/v/release/TeelichtFoxy/ptz-autofollow">
   </a>
 </p>
 
-**PTZ RTSP Autofollow** verbindet lokale Bildverarbeitung mit direkter
+**PTZ Autofollow** verbindet lokale Bildverarbeitung mit direkter
 Kamerasteuerung – ohne Browserfenster und ohne Cloud-Erkennung.
 
 - RTSP-Livevorschau und Personenverfolgung mit möglichst wenig zusätzlicher
@@ -28,21 +28,21 @@ Kamerasteuerung – ohne Browserfenster und ohne Cloud-Erkennung.
 - CPU oder verfügbare ONNX-Runtime-Rechengeräte auswählbar
 - Native Installer für Windows, Apple-Silicon-macOS und Linux
 
-[Downloads](https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest) ·
+[Downloads](https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest) ·
 [Installation](#plattformen) · [Quellcode starten](#start-aus-dem-quellcode) ·
 [Auto-Follow](#auto-follow-und-ptz)
 
 ## Plattformen
 
 Die App läuft unter Windows, macOS und Linux. Vorgefertigte Installer gibt es
-auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-rtsp-autofollow/releases/latest):
+auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest):
 
 - Windows 10/11 (64 Bit): Setup-`.exe`
 - macOS (Apple Silicon, ARM64): `.dmg` (Intel-Macs werden nicht unterstützt)
 - Linux (x86_64): `.AppImage`
 
 Installer herunterladen, installieren beziehungsweise starten und
-**PTZ RTSP Autofollow** öffnen. Die App startet in einem nativen Fenster und
+**PTZ Autofollow** öffnen. Die App startet in einem nativen Fenster und
 öffnet keinen externen Browser. Eine lokale API verbindet Oberfläche und
 Kameradienst und lauscht ausschließlich auf dem eigenen Rechner.
 Zu jedem Release gehört `SHA256SUMS` zur Integritätsprüfung der Downloads.
@@ -50,6 +50,8 @@ Zu jedem Release gehört `SHA256SUMS` zur Integritätsprüfung der Downloads.
 Die Installer enthalten Python und die benötigten Bibliotheken. Erkennungsmodelle
 werden erst bei ihrer Auswahl heruntergeladen. Tresor und Modelle bleiben im
 Benutzerprofil und werden durch eine Deinstallation nicht automatisch gelöscht.
+Bestehende interne Datei- und Installationsnamen bleiben aus
+Kompatibilitätsgründen vorerst unverändert.
 
 Die Installer sind derzeit nicht code-signiert. Windows SmartScreen oder macOS
 Gatekeeper können deshalb beim ersten Öffnen eine Warnung zeigen. Lade Installer

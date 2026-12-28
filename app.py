@@ -380,7 +380,7 @@ class CameraState:
     ptz_last_check_at: float = 0
 
 
-app = FastAPI(title="PTZ RTSP Autofollow")
+app = FastAPI(title="PTZ Autofollow")
 state = CameraState()
 state_lock = threading.Lock()
 frame_lock = threading.Lock()

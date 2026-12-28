@@ -422,7 +422,7 @@ class NativeWindow(QMainWindow):
         self.vault_unlocked = False
         self._loading_camera = False
 
-        self.setWindowTitle("PTZ RTSP Autofollow")
+        self.setWindowTitle("PTZ Autofollow")
         self.setWindowIcon(QIcon(str(app_icon_path())))
         self.resize(1500, 960)
         self.stack = QStackedWidget()
@@ -441,7 +441,7 @@ class NativeWindow(QMainWindow):
         self.vault_page = QWidget()
         outer = QVBoxLayout(self.vault_page)
         outer.addStretch()
-        card = QGroupBox("PTZ RTSP Autofollow")
+        card = QGroupBox("PTZ Autofollow")
         card.setMaximumWidth(540)
         form = QVBoxLayout(card)
         self.vault_intro = QLabel(
@@ -486,7 +486,7 @@ class NativeWindow(QMainWindow):
         self.dashboard = QWidget()
         root = QVBoxLayout(self.dashboard)
         header = QHBoxLayout()
-        title = QLabel("PTZ RTSP Autofollow")
+        title = QLabel("PTZ Autofollow")
         title.setStyleSheet("font-size: 20px; font-weight: 600")
         header.addWidget(title)
         header.addStretch()

@@ -1,4 +1,4 @@
-#define AppName "PTZ RTSP Autofollow"
+#define AppName "PTZ Autofollow"
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif

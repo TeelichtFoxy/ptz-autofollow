@@ -22,7 +22,7 @@ from native_ui import NativeWindow
 class DesktopApplication:
     def __init__(self):
         self.qt_app = QApplication(sys.argv)
-        self.qt_app.setApplicationName("PTZ RTSP Autofollow")
+        self.qt_app.setApplicationName("PTZ Autofollow")
         self.qt_app.setOrganizationName("TeelichtFoxy")
         self.server = uvicorn.Server(
             uvicorn.Config(
