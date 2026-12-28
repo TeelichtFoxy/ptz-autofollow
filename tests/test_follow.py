@@ -1,6 +1,7 @@
 import unittest
 from itertools import groupby
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import app
 from pydantic import ValidationError
@@ -56,6 +57,22 @@ class FollowLogicTests(unittest.TestCase):
             app.camera_follow_velocity(outside_right, 640, 480, 0.82, 0.15, 150)[:2],
             (0.15, 0),
         )
+
+    def test_follow_sends_configured_speed_to_onvif(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        ptz = Mock()
+        ptz.create_type.return_value = SimpleNamespace()
+        target = {"x": 0, "y": 0, "w": 80, "h": 80}
+        for speed in (0.01, 0.35, 1.0):
+            with self.subTest(speed=speed):
+                pan, tilt, zoom = app.camera_follow_velocity(
+                    target, 640, 480, 0.82, speed, zoom_speed=0.04
+                )
+                with patch.object(runtime, "ptz_context", return_value=(None, ptz, "profile")):
+                    runtime.perform_ptz(pan=pan, tilt=tilt, zoom=zoom)
+                request = ptz.ContinuousMove.call_args.args[0]
+                self.assertEqual(request.Velocity["PanTilt"], {"x": -speed, "y": speed})
+                self.assertEqual(request.Velocity["Zoom"]["x"], -0.04)
 
     def test_camera_follow_uses_vertical_tolerance_and_configured_size(self):
         above_center = {"x": 280, "y": 70, "w": 80, "h": 160}

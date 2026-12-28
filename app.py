@@ -188,14 +188,14 @@ class Zone(BaseModel):
 
 class FollowSettings(BaseModel):
     zone: Zone
-    speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    speed: float = Field(default=0.15, ge=0.01, le=1.0)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
 
 
 class CameraFollowSettings(BaseModel):
-    speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    speed: float = Field(default=0.15, ge=0.01, le=1.0)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -224,7 +224,7 @@ class CameraProfile(BaseModel):
     zone: Zone = Field(default_factory=Zone)
     target_frame_height: float = Field(default=0.82, ge=0.2, le=0.96)
     center_tolerance_px: int = Field(default=150, ge=10, le=200)
-    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     zoom_tolerance_percent: int = Field(default=10, ge=0, le=50)
     zoom_delay_seconds: float = Field(default=0, ge=0, le=10)
     zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
@@ -250,7 +250,7 @@ class CameraProfileInput(BaseModel):
     zone: Zone = Field(default_factory=Zone)
     target_frame_height: float | None = Field(default=None, ge=0.2, le=0.96)
     center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
-    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     zoom_tolerance_percent: int | None = Field(default=None, ge=0, le=50)
     zoom_delay_seconds: float | None = Field(default=None, ge=0, le=10)
     zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
@@ -279,7 +279,7 @@ class VaultSettings(BaseModel):
     detection_interval_ms: int = Field(default=500, ge=20, le=5000)
     person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
-    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -334,7 +334,7 @@ class LegacyBrowserSettings(BaseModel):
     detection_interval_ms: int = Field(default=500, ge=20, le=5000)
     person_model_id: Literal["yolo11n", "mediapipe_person"] = DEFAULT_PERSON_MODEL_ID
     zone: Zone = Field(default_factory=Zone)
-    follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None

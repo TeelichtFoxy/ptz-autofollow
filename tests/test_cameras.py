@@ -134,6 +134,23 @@ class CameraProfileTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             app.CameraProfileInput(name="Kanzel", detection_interval_ms=19)
 
+    def test_follow_speed_range_is_consistent_across_profile_and_api_models(self):
+        models = (
+            (app.FollowSettings, "speed", {"zone": {}}),
+            (app.CameraFollowSettings, "speed", {}),
+            (app.CameraProfile, "follow_speed", {"id": "camera", "name": "Kamera"}),
+            (app.CameraProfileInput, "follow_speed", {"name": "Kamera"}),
+            (app.VaultSettings, "follow_speed", {}),
+            (app.LegacyBrowserSettings, "follow_speed", {}),
+        )
+        for model, field, defaults in models:
+            for speed in (0.01, 0.15, 0.35, 1.0):
+                with self.subTest(model=model.__name__, speed=speed):
+                    self.assertEqual(getattr(model(**defaults, **{field: speed}), field), speed)
+            for speed in (0, 1.01):
+                with self.subTest(model=model.__name__, speed=speed), self.assertRaises(ValidationError):
+                    model(**defaults, **{field: speed})
+
     def test_target_frame_and_center_tolerance_are_validated(self):
         profile = app.CameraProfile(
             id="camera",
@@ -313,6 +330,7 @@ class CameraProfileTests(unittest.TestCase):
                         await app.configure_camera_follow(
                             camera_id,
                             app.CameraFollowSettings(
+                                speed=1.0,
                                 target_frame_height=0.75,
                                 center_tolerance_px=180,
                                 zoom_tolerance_percent=25,
@@ -328,6 +346,11 @@ class CameraProfileTests(unittest.TestCase):
                                 app.get_camera_profile(camera_id).center_tolerance_px,
                             ),
                             (0.75, 180),
+                        )
+                        saved, _, _ = app.decrypt_vault("test-password")
+                        self.assertEqual(
+                            app.VaultSettings.model_validate(saved).cameras[0].follow_speed,
+                            1.0,
                         )
                         revealed = await app.reveal_camera_credentials(
                             camera_id,
@@ -345,6 +368,7 @@ class CameraProfileTests(unittest.TestCase):
                             app.CameraProfileInput(
                                 name="Kanzel links",
                                 onvif_host="camera.local",
+                                follow_speed=1.0,
                                 vmix_fullscreen_input="input-full",
                                 vmix_presentation_input="input-presentation",
                             ),
@@ -357,6 +381,7 @@ class CameraProfileTests(unittest.TestCase):
                         self.assertEqual(profile.onvif_password, "private-onvif")
                         self.assertEqual(profile.target_frame_height, 0.75)
                         self.assertEqual(profile.center_tolerance_px, 180)
+                        self.assertEqual(profile.follow_speed, 1.0)
                         self.assertEqual(
                             (profile.zoom_tolerance_percent, profile.zoom_delay_seconds, profile.zoom_speed),
                             (25, 1.5, 0.04),

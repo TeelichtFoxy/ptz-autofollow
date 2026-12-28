@@ -692,10 +692,9 @@ class NativeWindow(QMainWindow):
             zoom_row.addWidget(button)
         layout.addLayout(zoom_row)
 
-        self.follow_speed = QDoubleSpinBox()
-        self.follow_speed.setRange(0.05, 0.35)
-        self.follow_speed.setSingleStep(0.01)
-        self.follow_speed.setSuffix(" ×")
+        self.follow_speed = QSpinBox()
+        self.follow_speed.setRange(1, 100)
+        self.follow_speed.setSuffix(" %")
         self.lost_action = QComboBox()
         self.lost_action.addItem("Zum Preset zurück", "preset")
         self.lost_action.addItem("Position halten", "hold")
@@ -1395,7 +1394,7 @@ class NativeWindow(QMainWindow):
             "zone": self.legacy_zone.copy(),
             "target_frame_height": self.tracking_preview.target_frame_height,
             "center_tolerance_px": self.center_tolerance.value(),
-            "follow_speed": self.follow_speed.value(),
+            "follow_speed": self.follow_speed.value() / 100,
             "zoom_tolerance_percent": self.zoom_tolerance.value(),
             "zoom_delay_seconds": self.zoom_delay.value(),
             "zoom_speed": self.zoom_speed.value(),
@@ -1416,7 +1415,7 @@ class NativeWindow(QMainWindow):
             camera.get("center_tolerance_px", 150),
         )
         self.center_tolerance.setValue(camera.get("center_tolerance_px", 150))
-        self.follow_speed.setValue(camera.get("follow_speed", 0.15))
+        self.follow_speed.setValue(round(camera.get("follow_speed", 0.15) * 100))
         self.zoom_tolerance.setValue(camera.get("zoom_tolerance_percent", 10))
         self.zoom_delay.setValue(camera.get("zoom_delay_seconds", 0))
         zoom_speed = camera.get("zoom_speed")

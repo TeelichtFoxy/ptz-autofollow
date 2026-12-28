@@ -135,6 +135,20 @@ class TrackingCompositionTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_follow_speed_percent_loads_and_saves_normalized_values(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window.selected_camera_id = "camera"
+            for percent in (1, 15, 35, 100):
+                with self.subTest(percent=percent):
+                    window._load_follow_form({"follow_speed": percent / 100})
+                    self.assertEqual(window.follow_speed.value(), percent)
+                    with patch.object(window.api, "request") as request:
+                        window.save_follow_settings()
+                    self.assertEqual(request.call_args.args[2]["speed"], percent / 100)
+        finally:
+            window.close()
+
     def test_network_stream_address_validation(self):
         self.assertEqual(network_stream_url("udp", "239.1.2.3", 1234), "udp://239.1.2.3:1234")
         self.assertEqual(network_stream_url("tcp", "::1", 8080), "tcp://[::1]:8080")

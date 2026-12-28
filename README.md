@@ -233,6 +233,10 @@ automatisches Heranzoomen findet nicht statt. Manuelle PTZ-Tasten pausieren
 Auto-Follow. ONVIF-Presets lassen sich speichern, anfahren und als Rückkehrpunkt
 bei Zielverlust verwenden.
 
+Die Schwenk-/Neigegeschwindigkeit für Auto-Follow ist von 1–100 % einstellbar
+(ONVIF-Wert 0,01–1,00); voreingestellt sind 15 %. Die tatsächliche Bewegung
+hängt von der Kamera ab. Die Zoomgeschwindigkeit wird separat eingestellt.
+
 Wird das ausgewählte Ziel bei aktivem Auto-Follow nicht mehr erkannt, wählt
 die App automatisch das erkannte Ziel, dessen Mittelpunkt der Bildmitte am
 nächsten liegt. Das kann eine andere Person sein; eine Identitätsprüfung
