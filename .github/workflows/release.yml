@@ -3,8 +3,6 @@ name: Build and publish installers
 on:
   workflow_dispatch:
   push:
-    branches:
-      - "verify-stream-build"
     tags:
       - "v*"
 
