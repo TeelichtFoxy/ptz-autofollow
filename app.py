@@ -182,6 +182,11 @@ class CameraFollowSettings(BaseModel):
     preset_token: str | None = None
     target_frame_height: float | None = Field(default=None, ge=0.2, le=0.96)
     center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
+    zoom_tolerance_percent: int | None = Field(default=None, ge=0, le=50)
+    zoom_delay_seconds: float | None = Field(default=None, ge=0, le=10)
+    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
+    zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
 
 
 class CameraProfile(BaseModel):
@@ -201,6 +206,11 @@ class CameraProfile(BaseModel):
     target_frame_height: float = Field(default=0.82, ge=0.2, le=0.96)
     center_tolerance_px: int = Field(default=150, ge=10, le=200)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    zoom_tolerance_percent: int = Field(default=10, ge=0, le=50)
+    zoom_delay_seconds: float = Field(default=0, ge=0, le=10)
+    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_pulse_ms: int = Field(default=200, ge=50, le=2000)
+    zoom_pause_ms: int = Field(default=500, ge=0, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -222,6 +232,11 @@ class CameraProfileInput(BaseModel):
     target_frame_height: float | None = Field(default=None, ge=0.2, le=0.96)
     center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
     follow_speed: float = Field(default=0.15, ge=0.05, le=0.35)
+    zoom_tolerance_percent: int | None = Field(default=None, ge=0, le=50)
+    zoom_delay_seconds: float | None = Field(default=None, ge=0, le=10)
+    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
+    zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -817,6 +832,11 @@ async def list_cameras():
                 "target_frame_height": profile.target_frame_height,
                 "center_tolerance_px": profile.center_tolerance_px,
                 "follow_speed": profile.follow_speed,
+                "zoom_tolerance_percent": profile.zoom_tolerance_percent,
+                "zoom_delay_seconds": profile.zoom_delay_seconds,
+                "zoom_speed": profile.zoom_speed,
+                "zoom_pulse_ms": profile.zoom_pulse_ms,
+                "zoom_pause_ms": profile.zoom_pause_ms,
                 "lost_target_action": profile.lost_target_action,
                 "lost_target_delay_seconds": profile.lost_target_delay_seconds,
                 "fallback_preset_token": profile.preset_token,
@@ -925,6 +945,31 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
                 config.center_tolerance_px
                 if config.center_tolerance_px is not None
                 else current.center_tolerance_px
+            ),
+            zoom_tolerance_percent=(
+                config.zoom_tolerance_percent
+                if config.zoom_tolerance_percent is not None
+                else current.zoom_tolerance_percent
+            ),
+            zoom_delay_seconds=(
+                config.zoom_delay_seconds
+                if config.zoom_delay_seconds is not None
+                else current.zoom_delay_seconds
+            ),
+            zoom_speed=(
+                config.zoom_speed
+                if config.zoom_speed is not None
+                else current.zoom_speed
+            ),
+            zoom_pulse_ms=(
+                config.zoom_pulse_ms
+                if config.zoom_pulse_ms is not None
+                else current.zoom_pulse_ms
+            ),
+            zoom_pause_ms=(
+                config.zoom_pause_ms
+                if config.zoom_pause_ms is not None
+                else current.zoom_pause_ms
             ),
         )
         updated = CameraProfile.model_validate(values)
@@ -1039,6 +1084,31 @@ async def configure_camera_follow(camera_id: str, settings: CameraFollowSettings
                     else current.center_tolerance_px
                 ),
                 "follow_speed": settings.speed,
+                "zoom_tolerance_percent": (
+                    settings.zoom_tolerance_percent
+                    if settings.zoom_tolerance_percent is not None
+                    else current.zoom_tolerance_percent
+                ),
+                "zoom_delay_seconds": (
+                    settings.zoom_delay_seconds
+                    if settings.zoom_delay_seconds is not None
+                    else current.zoom_delay_seconds
+                ),
+                "zoom_speed": (
+                    settings.zoom_speed
+                    if settings.zoom_speed is not None
+                    else current.zoom_speed
+                ),
+                "zoom_pulse_ms": (
+                    settings.zoom_pulse_ms
+                    if settings.zoom_pulse_ms is not None
+                    else current.zoom_pulse_ms
+                ),
+                "zoom_pause_ms": (
+                    settings.zoom_pause_ms
+                    if settings.zoom_pause_ms is not None
+                    else current.zoom_pause_ms
+                ),
                 "lost_target_action": settings.lost_target_action,
                 "lost_target_delay_seconds": settings.lost_target_delay_seconds,
                 "preset_token": settings.preset_token,
@@ -1929,6 +1999,8 @@ def camera_follow_velocity(
     target_frame_height,
     speed,
     center_tolerance_px=150,
+    zoom_tolerance_percent=10,
+    zoom_speed=None,
 ):
     image_width = max(width, 1)
     image_height = max(height, 1)
@@ -1947,17 +2019,68 @@ def camera_follow_velocity(
     )
 
     desired_height = target_frame_height * image_height
-    desired_width = desired_height / 2
-    size_ratio = max(
-        target["w"] / max(desired_width, 1),
-        target["h"] / max(desired_height, 1),
-    )
+    frame_top = (image_height - desired_height) / 2
+    frame_bottom = (image_height + desired_height) / 2
+    zoom_tolerance = desired_height * zoom_tolerance_percent / 100
+    zoom_rate = min(speed, 0.15) if zoom_speed is None else zoom_speed
     zoom = (
-        -min(speed, 0.15) if size_ratio > 1.1
-        else min(speed, 0.15) if size_ratio < 0.9
+        -zoom_rate if (
+            target["y"] < frame_top - zoom_tolerance
+            or target["y"] + target["h"] > frame_bottom + zoom_tolerance
+            or (target["y"] <= 0 and frame_top > 0)
+            or (target["y"] + target["h"] >= image_height and frame_bottom < image_height)
+        )
         else 0
     )
     return pan, tilt, zoom
+
+
+class ZoomDelay:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.direction = 0
+        self.since = None
+
+    def apply(self, zoom, delay, now):
+        direction = (zoom > 0) - (zoom < 0)
+        if direction == 0:
+            self.reset()
+            return 0
+        if direction != self.direction:
+            self.direction = direction
+            self.since = now
+        return zoom if now - self.since >= delay else 0
+
+
+class ZoomPulse:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.zoom = 0
+        self.deadline = 0
+        self.ready_at = 0
+
+    def expire(self, now, pause):
+        if self.zoom and now >= self.deadline:
+            self.zoom = 0
+            self.ready_at = now + pause
+            return True
+        return False
+
+    def apply(self, zoom, now, duration, pause):
+        if self.zoom:
+            if not zoom or (zoom > 0) != (self.zoom > 0):
+                self.zoom = 0
+                self.ready_at = now + pause
+            else:
+                self.zoom = zoom
+        elif zoom and now >= self.ready_at:
+            self.zoom = zoom
+            self.deadline = now + duration
+        return self.zoom
 
 
 class LatestFrameCapture:
@@ -2119,6 +2242,7 @@ class CameraRuntime:
             with self.track_lock:
                 self.tracks.clear()
                 self.next_target_id = 1
+            with self.follow_lock:
                 self.selected_target_id = None
             with self.state_lock:
                 self.state.targets = []
@@ -2190,6 +2314,11 @@ class CameraRuntime:
             "target_frame_height": profile.target_frame_height,
             "center_tolerance_px": profile.center_tolerance_px,
             "follow_speed": profile.follow_speed,
+            "zoom_tolerance_percent": profile.zoom_tolerance_percent,
+            "zoom_delay_seconds": profile.zoom_delay_seconds,
+            "zoom_speed": profile.zoom_speed,
+            "zoom_pulse_ms": profile.zoom_pulse_ms,
+            "zoom_pause_ms": profile.zoom_pause_ms,
             "lost_target_action": profile.lost_target_action,
             "lost_target_delay_seconds": profile.lost_target_delay_seconds,
             "fallback_preset_token": profile.preset_token,
@@ -2260,6 +2389,40 @@ class CameraRuntime:
                 }
                 for target in targets
             ]
+
+    def reselect_missing_target(self, expected_target_id, detection_at):
+        with self.state_lock:
+            if (
+                not self.state.follow_enabled
+                or not self.state.connected
+                or self.state.detection_last_at != detection_at
+                or detection_at <= 0
+                or self.state.width <= 0
+                or self.state.height <= 0
+                or not self.state.targets
+            ):
+                return None
+            with self.follow_lock:
+                if (
+                    expected_target_id is None
+                    or self.selected_target_id != expected_target_id
+                    or any(
+                        target["id"] == expected_target_id
+                        for target in self.state.targets
+                    )
+                ):
+                    return None
+                center_x = self.state.width / 2
+                center_y = self.state.height / 2
+                target = min(
+                    self.state.targets,
+                    key=lambda item: (
+                        (item["x"] + item["w"] / 2 - center_x) ** 2
+                        + (item["y"] + item["h"] / 2 - center_y) ** 2
+                    ),
+                )
+                self.selected_target_id = target["id"]
+                return target.copy()
 
     def open_capture(self, url):
         if not url:
@@ -2592,6 +2755,9 @@ class CameraRuntime:
         last_evaluated_detection_at = 0
         lost_since = None
         preset_returned = False
+        zoom_delay = ZoomDelay()
+        zoom_pulse = ZoomPulse()
+        zoom_context = None
         while not self.stop_event.is_set():
             profile = self.get_profile()
             with self.state_lock:
@@ -2603,6 +2769,9 @@ class CameraRuntime:
             with self.follow_lock:
                 target_id = self.selected_target_id
             if not enabled:
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = None
                 last_velocity = None
                 last_evaluated_detection_at = 0
                 lost_since = None
@@ -2610,6 +2779,9 @@ class CameraRuntime:
                 self.stop_event.wait(0.2)
                 continue
             if not connected or not profile.onvif_host:
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = None
                 if last_velocity is not None:
                     try:
                         self.perform_auto_ptz(stop=True)
@@ -2620,7 +2792,16 @@ class CameraRuntime:
                 self.stop_event.wait(0.2)
                 continue
             target = next((item for item in targets if item["id"] == target_id), None)
+            reselected = False
+            if target is None and detection_at > last_evaluated_detection_at:
+                target = self.reselect_missing_target(target_id, detection_at)
+                if target is not None:
+                    target_id = target["id"]
+                    reselected = True
             if target is None:
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = None
                 now = time.monotonic()
                 lost_since = lost_since or now
                 if last_velocity is not None:
@@ -2654,28 +2835,84 @@ class CameraRuntime:
                     self.update_state(follow_state="Ziel verloren · halte Position")
                 self.stop_event.wait(0.2)
                 continue
+            if (reselected and last_velocity is not None) or preset_returned:
+                try:
+                    if not self.perform_auto_ptz(stop=True):
+                        last_velocity = None
+                        continue
+                except Exception as exc:
+                    LOGGER.exception("PTZ-Stop bei neuem Ziel fehlgeschlagen")
+                    self.update_state(
+                        follow_enabled=False,
+                        follow_state="Auto-Follow gestoppt",
+                        follow_error=str(exc),
+                    )
+                    last_velocity = None
+                    continue
+                last_velocity = None
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = None
             lost_since = None
             preset_returned = False
-            if detection_at <= last_evaluated_detection_at:
-                self.stop_event.wait(0.1)
+            now = time.monotonic()
+            pulse_expired = zoom_pulse.expire(now, profile.zoom_pause_ms / 1000)
+            new_detection = detection_at > last_evaluated_detection_at
+            if not new_detection and not pulse_expired:
+                wait = 0.05
+                if zoom_pulse.zoom:
+                    wait = min(wait, max(0.001, zoom_pulse.deadline - now))
+                self.stop_event.wait(wait)
                 continue
-            last_evaluated_detection_at = detection_at
-            velocity = camera_follow_velocity(
-                target,
-                width,
-                height,
+            current_zoom_context = (
+                target_id,
                 profile.target_frame_height,
-                profile.follow_speed,
-                profile.center_tolerance_px,
+                profile.zoom_tolerance_percent,
+                profile.zoom_delay_seconds,
+                profile.zoom_speed,
+                profile.zoom_pulse_ms,
+                profile.zoom_pause_ms,
             )
-            if velocity == (0, 0, 0) or time.monotonic() - last_command_at >= 0.35:
+            if current_zoom_context != zoom_context:
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = current_zoom_context
+            if new_detection:
+                last_evaluated_detection_at = detection_at
+                velocity = camera_follow_velocity(
+                    target,
+                    width,
+                    height,
+                    profile.target_frame_height,
+                    profile.follow_speed,
+                    profile.center_tolerance_px,
+                    profile.zoom_tolerance_percent,
+                    profile.zoom_speed,
+                )
+                requested_zoom = zoom_delay.apply(
+                    velocity[2], profile.zoom_delay_seconds, now
+                )
+                zoom = (
+                    0 if pulse_expired else zoom_pulse.apply(
+                        requested_zoom,
+                        now,
+                        profile.zoom_pulse_ms / 1000,
+                        profile.zoom_pause_ms / 1000,
+                    )
+                )
+                velocity = (velocity[0], velocity[1], zoom)
+            else:
+                velocity = (last_velocity[0], last_velocity[1], 0)
+            zoom_changed = last_velocity is not None and velocity[2] != last_velocity[2]
+            if velocity == (0, 0, 0) or zoom_changed or now - last_command_at >= 0.35:
                 try:
                     if velocity == (0, 0, 0):
                         if last_velocity is not None:
                             if not self.perform_auto_ptz(stop=True):
                                 last_velocity = None
+                                zoom_pulse.reset()
                                 continue
-                        self.update_state(follow_state="Ziel im roten Bereich", follow_error="")
+                        self.update_state(follow_state="Ziel innerhalb der Toleranzen", follow_error="")
                     else:
                         if not self.perform_auto_ptz(
                             pan=velocity[0],
@@ -2683,6 +2920,7 @@ class CameraRuntime:
                             zoom=velocity[2],
                         ):
                             last_velocity = None
+                            zoom_pulse.reset()
                             continue
                         self.update_state(
                             follow_state="Folgt dem ausgewählten Ziel",
@@ -2698,7 +2936,8 @@ class CameraRuntime:
                         follow_error=str(exc),
                     )
                     last_velocity = None
-            self.stop_event.wait(0.2)
+                    zoom_pulse.reset()
+            self.stop_event.wait(0.05)
 
 
 class DirectorRuntime:

@@ -651,12 +651,53 @@ class NativeWindow(QMainWindow):
         self.center_tolerance.setSingleStep(1)
         self.center_tolerance.setValue(150)
         self.center_tolerance.setSuffix(" Quellpixel")
+        self.zoom_tolerance = QSpinBox()
+        self.zoom_tolerance.setRange(0, 50)
+        self.zoom_tolerance.setValue(10)
+        self.zoom_tolerance.setSuffix(" %")
+        self.zoom_tolerance.setToolTip(
+            "Zulässige Überschreitung ober- oder unterhalb des roten Rahmens "
+            "in Prozent seiner Höhe, bevor herausgezoomt wird."
+        )
+        self.zoom_delay = QDoubleSpinBox()
+        self.zoom_delay.setRange(0, 10)
+        self.zoom_delay.setDecimals(1)
+        self.zoom_delay.setSingleStep(0.1)
+        self.zoom_delay.setSuffix(" s")
+        self.zoom_delay.setToolTip(
+            "Die Abweichung muss so lange in derselben Richtung bestehen, "
+            "bevor der Zoom startet."
+        )
+        self.zoom_speed = QDoubleSpinBox()
+        self.zoom_speed.setRange(0.01, 0.35)
+        self.zoom_speed.setSingleStep(0.01)
+        self.zoom_speed.setValue(0.15)
+        self.zoom_speed.setSuffix(" ×")
+        self.zoom_pulse = QSpinBox()
+        self.zoom_pulse.setRange(50, 2000)
+        self.zoom_pulse.setSingleStep(50)
+        self.zoom_pulse.setValue(200)
+        self.zoom_pulse.setSuffix(" ms")
+        self.zoom_pulse.setToolTip("Maximale Dauer eines automatischen Zoom-Impulses.")
+        self.zoom_pause = QSpinBox()
+        self.zoom_pause.setRange(0, 5000)
+        self.zoom_pause.setSingleStep(50)
+        self.zoom_pause.setValue(500)
+        self.zoom_pause.setSuffix(" ms")
+        self.zoom_pause.setToolTip(
+            "Pause nach einem Zoom-Impuls; danach wird auf eine neue Erkennung gewartet."
+        )
         self.preset_selector = QComboBox()
         self.preset_selector.currentIndexChanged.connect(self._preset_changed)
         zone_form_widget = QWidget()
         zone_form = QFormLayout(zone_form_widget)
-        zone_form.addRow("Geschwindigkeit", self.follow_speed)
+        zone_form.addRow("Schwenk-/Neigegeschwindigkeit", self.follow_speed)
         zone_form.addRow("Anker-Toleranz", self.center_tolerance)
+        zone_form.addRow("Zoom-Toleranz", self.zoom_tolerance)
+        zone_form.addRow("Zoom-Verzögerung", self.zoom_delay)
+        zone_form.addRow("Zoomgeschwindigkeit", self.zoom_speed)
+        zone_form.addRow("Zoom-Impulsdauer", self.zoom_pulse)
+        zone_form.addRow("Zoom-Pause", self.zoom_pause)
         zone_form.addRow("Bei Zielverlust", self.lost_action)
         zone_form.addRow("Wartezeit (Sekunden)", self.lost_delay)
         zone_form.addRow("Rückkehr-Preset", self.preset_selector)
@@ -1156,6 +1197,11 @@ class NativeWindow(QMainWindow):
             "target_frame_height": self.tracking_preview.target_frame_height,
             "center_tolerance_px": self.center_tolerance.value(),
             "follow_speed": self.follow_speed.value(),
+            "zoom_tolerance_percent": self.zoom_tolerance.value(),
+            "zoom_delay_seconds": self.zoom_delay.value(),
+            "zoom_speed": self.zoom_speed.value(),
+            "zoom_pulse_ms": self.zoom_pulse.value(),
+            "zoom_pause_ms": self.zoom_pause.value(),
             "lost_target_action": self.lost_action.currentData(),
             "lost_target_delay_seconds": self.lost_delay.value(),
             "preset_token": self.preset_selector.currentData() or None,
@@ -1172,6 +1218,15 @@ class NativeWindow(QMainWindow):
         )
         self.center_tolerance.setValue(camera.get("center_tolerance_px", 150))
         self.follow_speed.setValue(camera.get("follow_speed", 0.15))
+        self.zoom_tolerance.setValue(camera.get("zoom_tolerance_percent", 10))
+        self.zoom_delay.setValue(camera.get("zoom_delay_seconds", 0))
+        zoom_speed = camera.get("zoom_speed")
+        self.zoom_speed.setValue(
+            zoom_speed if zoom_speed is not None
+            else min(camera.get("follow_speed", 0.15), 0.15)
+        )
+        self.zoom_pulse.setValue(camera.get("zoom_pulse_ms", 200))
+        self.zoom_pause.setValue(camera.get("zoom_pause_ms", 500))
         self.lost_action.setCurrentIndex(
             max(0, self.lost_action.findData(camera.get("lost_target_action", "preset")))
         )
@@ -1207,6 +1262,11 @@ class NativeWindow(QMainWindow):
             "target_frame_height": values["target_frame_height"],
             "center_tolerance_px": values["center_tolerance_px"],
             "speed": values["follow_speed"],
+            "zoom_tolerance_percent": values["zoom_tolerance_percent"],
+            "zoom_delay_seconds": values["zoom_delay_seconds"],
+            "zoom_speed": values["zoom_speed"],
+            "zoom_pulse_ms": values["zoom_pulse_ms"],
+            "zoom_pause_ms": values["zoom_pause_ms"],
             "lost_target_action": values["lost_target_action"],
             "lost_target_delay_seconds": values["lost_target_delay_seconds"],
             "preset_token": values["preset_token"],

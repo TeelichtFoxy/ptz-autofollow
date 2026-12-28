@@ -108,6 +108,30 @@ class CameraProfileTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             app.CameraProfileInput(name="Kanzel", center_tolerance_px=9)
 
+    def test_zoom_settings_validate_and_old_profiles_keep_speed_fallback(self):
+        profile = app.CameraProfile(id="camera", name="Kamera", follow_speed=0.08)
+        self.assertEqual(
+            (profile.zoom_tolerance_percent, profile.zoom_delay_seconds, profile.zoom_speed),
+            (10, 0, None),
+        )
+        self.assertEqual(
+            app.camera_follow_velocity(
+                {"x": 0, "y": 0, "w": 100, "h": 480},
+                640, 480, 0.8, profile.follow_speed,
+                zoom_speed=profile.zoom_speed,
+            )[2],
+            -0.08,
+        )
+        for field, value in (
+            ("zoom_tolerance_percent", 51),
+            ("zoom_delay_seconds", -0.1),
+            ("zoom_speed", 0.36),
+            ("zoom_pulse_ms", 49),
+            ("zoom_pause_ms", 5001),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                app.CameraFollowSettings(**{field: value})
+
     def test_camera_runtime_state_is_independent_and_does_not_expose_secrets(self):
         first = app.CameraRuntime(
             app.CameraProfile(
@@ -247,6 +271,11 @@ class CameraProfileTests(unittest.TestCase):
                             app.CameraFollowSettings(
                                 target_frame_height=0.75,
                                 center_tolerance_px=180,
+                                zoom_tolerance_percent=25,
+                                zoom_delay_seconds=1.5,
+                                zoom_speed=0.04,
+                                zoom_pulse_ms=300,
+                                zoom_pause_ms=700,
                             ),
                         )
                         self.assertEqual(
@@ -284,6 +313,17 @@ class CameraProfileTests(unittest.TestCase):
                         self.assertEqual(profile.onvif_password, "private-onvif")
                         self.assertEqual(profile.target_frame_height, 0.75)
                         self.assertEqual(profile.center_tolerance_px, 180)
+                        self.assertEqual(
+                            (profile.zoom_tolerance_percent, profile.zoom_delay_seconds, profile.zoom_speed),
+                            (25, 1.5, 0.04),
+                        )
+                        self.assertEqual((profile.zoom_pulse_ms, profile.zoom_pause_ms), (300, 700))
+                        listed = (await app.list_cameras())["cameras"][0]
+                        self.assertEqual(
+                            (listed["zoom_tolerance_percent"], listed["zoom_delay_seconds"], listed["zoom_speed"]),
+                            (25, 1.5, 0.04),
+                        )
+                        self.assertEqual((listed["zoom_pulse_ms"], listed["zoom_pause_ms"]), (300, 700))
                         await app.delete_camera_credential(
                             camera_id,
                             app.CredentialRemoval(kind="rtsp"),

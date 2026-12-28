@@ -1,4 +1,6 @@
 import unittest
+from itertools import groupby
+from unittest.mock import patch
 
 import app
 from pydantic import ValidationError
@@ -67,7 +69,7 @@ class FollowLogicTests(unittest.TestCase):
             (0, 0),
         )
 
-    def test_camera_follow_zooms_person_to_red_frame_size(self):
+    def test_camera_follow_only_zooms_out_when_person_exceeds_frame(self):
         approximately_framed = {"x": 230, "y": 65, "w": 180, "h": 350}
         too_large = {"x": 200, "y": 0, "w": 240, "h": 500}
         too_small = {"x": 272, "y": 150, "w": 96, "h": 180}
@@ -88,8 +90,335 @@ class FollowLogicTests(unittest.TestCase):
         )
         self.assertEqual(
             app.camera_follow_velocity(too_small, 640, 480, 0.8, 0.2)[2],
-            0.15,
+            0,
         )
+
+    def test_zoom_only_out_for_vertical_frame_crossings(self):
+        examples = (
+            ({"x": 0, "y": 48, "w": 400, "h": 384}, (-0.15, 0)),
+            ({"x": 120, "y": 48, "w": 400, "h": 384}, (0, 0)),
+            ({"x": 280, "y": 120, "w": 80, "h": 160}, (0, 0)),
+            ({"x": 280, "y": 47, "w": 80, "h": 160}, (0, -0.15)),
+            ({"x": 280, "y": 250, "w": 80, "h": 183}, (0, -0.15)),
+        )
+        for target, (pan, zoom) in examples:
+            with self.subTest(target=target):
+                velocity = app.camera_follow_velocity(
+                    target, 640, 480, 0.8, 0.15,
+                    zoom_tolerance_percent=0,
+                )
+                self.assertEqual((velocity[0], velocity[2]), (pan, zoom))
+
+    def test_zoom_tolerance_applies_to_vertical_crossing(self):
+        for y, expected in ((31, 0), (30, 0), (29, -0.04)):
+            with self.subTest(y=y):
+                velocity = app.camera_follow_velocity(
+                    {"x": 280, "y": y, "w": 80, "h": 160},
+                    640, 500, 0.8, 0.2,
+                    zoom_tolerance_percent=5, zoom_speed=0.04,
+                )
+                self.assertEqual(velocity[2], expected)
+
+    def test_zoom_boundary_uses_actual_stream_height(self):
+        for y, expected in ((36, 0), (35, -0.15)):
+            with self.subTest(y=y):
+                velocity = app.camera_follow_velocity(
+                    {"x": 280, "y": y, "w": 80, "h": 160},
+                    640, 360, 0.8, 0.15, zoom_tolerance_percent=0,
+                )
+                self.assertEqual(velocity[2], expected)
+
+    def test_zoom_out_when_detection_reaches_image_edge_beyond_red_frame(self):
+        for y in (0, 200):
+            with self.subTest(y=y):
+                velocity = app.camera_follow_velocity(
+                    {"x": 280, "y": y, "w": 80, "h": 160},
+                    640, 360, 0.96, 0.15, zoom_tolerance_percent=10,
+                )
+                self.assertEqual(velocity[2], -0.15)
+
+    def test_follow_reselects_closest_to_image_center_after_target_loss(self):
+        runtime = app.CameraRuntime(
+            app.CameraProfile(id="camera", name="Kamera", onvif_host="camera")
+        )
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=360,
+            targets=[{"id": 1, "x": 0, "y": 50, "w": 80, "h": 160}],
+            detection_last_at=1,
+        )
+        selection_history = []
+        samples = [
+            [],
+            [
+                {"id": 2, "x": 400, "y": 80, "w": 80, "h": 160},
+                {"id": 3, "x": 260, "y": 80, "w": 80, "h": 160},
+            ],
+        ]
+
+        class FakeStopEvent:
+            index = 0
+
+            def is_set(self):
+                return self.index > len(samples)
+
+            def wait(self, _seconds):
+                selection_history.append(runtime.selected_target_id)
+                if self.index < len(samples):
+                    runtime.update_state(
+                        targets=samples[self.index], detection_last_at=self.index + 2
+                    )
+                self.index += 1
+
+        runtime.stop_event = FakeStopEvent()
+        with patch.object(runtime, "perform_auto_ptz", return_value=True) as move:
+            runtime.auto_follow_loop()
+
+        self.assertEqual(selection_history[:2], [1, 1])
+        self.assertEqual(runtime.selected_target_id, 3)
+        self.assertIn({"stop": True}, [call.kwargs for call in move.call_args_list])
+
+    def test_reselection_requires_active_follow_and_a_missing_selection(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        runtime.selected_target_id = 1
+        old = {"id": 1, "x": 0, "y": 0, "w": 40, "h": 80}
+        nearby = {"id": 2, "x": 300, "y": 140, "w": 40, "h": 80}
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=360,
+            targets=[old, nearby], detection_last_at=5,
+        )
+        self.assertIsNone(runtime.reselect_missing_target(1, 5))
+        runtime.update_state(targets=[nearby], follow_enabled=False)
+        self.assertIsNone(runtime.reselect_missing_target(1, 5))
+        self.assertEqual(runtime.selected_target_id, 1)
+        runtime.update_state(follow_enabled=True)
+        self.assertIsNone(runtime.reselect_missing_target(1, 4))
+        self.assertEqual(runtime.reselect_missing_target(1, 5)["id"], 2)
+
+    def test_reselection_stops_preset_return_before_following(self):
+        runtime = app.CameraRuntime(
+            app.CameraProfile(
+                id="camera", name="Kamera", onvif_host="camera",
+                lost_target_action="preset", lost_target_delay_seconds=1,
+                preset_token="home",
+            )
+        )
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=360,
+            targets=[{"id": 1, "x": 0, "y": 50, "w": 80, "h": 160}],
+            detection_last_at=1,
+        )
+        clock = [10.0]
+        events = []
+        samples = [
+            [],
+            [],
+            [{"id": 2, "x": 280, "y": 100, "w": 80, "h": 160}],
+        ]
+
+        class FakeStopEvent:
+            index = 0
+
+            def is_set(self):
+                return self.index > len(samples)
+
+            def wait(self, _seconds):
+                clock[0] += 1.1
+                if self.index < len(samples):
+                    runtime.update_state(
+                        targets=samples[self.index], detection_last_at=self.index + 2
+                    )
+                self.index += 1
+
+        def move(**kwargs):
+            events.append("stop" if kwargs.get("stop") else "move")
+            return True
+
+        def preset(_token):
+            events.append("preset")
+            return True
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=move
+        ), patch.object(runtime, "auto_goto_preset", side_effect=preset):
+            runtime.auto_follow_loop()
+
+        preset_index = events.index("preset")
+        self.assertEqual(events[preset_index + 1], "stop")
+        self.assertEqual(runtime.selected_target_id, 2)
+
+    def test_zoom_tolerance_and_speed_are_independent_of_pan_speed(self):
+        within_tolerance = {"x": 238, "y": 50, "w": 164, "h": 160}
+        outside_tolerance = {"x": 270, "y": 38, "w": 100, "h": 160}
+        self.assertEqual(
+            app.camera_follow_velocity(
+                within_tolerance, 640, 480, 0.6, 0.2,
+                zoom_tolerance_percent=20, zoom_speed=0.04,
+            )[2],
+            0,
+        )
+        self.assertEqual(
+            app.camera_follow_velocity(
+                outside_tolerance, 640, 480, 0.6, 0.2,
+                zoom_tolerance_percent=20, zoom_speed=0.04,
+            )[2],
+            -0.04,
+        )
+
+    def test_zoom_delay_restarts_when_direction_changes_or_target_stabilizes(self):
+        gate = app.ZoomDelay()
+        self.assertEqual(gate.apply(0.1, 1, 0), 0)
+        self.assertEqual(gate.apply(0.1, 1, 0.9), 0)
+        self.assertEqual(gate.apply(0.1, 1, 1), 0.1)
+        self.assertEqual(gate.apply(-0.1, 1, 1.1), 0)
+        self.assertEqual(gate.apply(0, 1, 1.5), 0)
+        self.assertEqual(gate.apply(-0.1, 1, 2), 0)
+        self.assertEqual(gate.apply(-0.1, 1, 3), -0.1)
+        gate.reset()
+        self.assertEqual(gate.apply(-0.1, 0, 4), -0.1)
+
+    def test_follow_loop_delays_zoom_and_stops_it_while_panning(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            target_frame_height=0.8, zoom_delay_seconds=0.3, zoom_speed=0.07,
+            zoom_pulse_ms=2000, zoom_pause_ms=0,
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(follow_enabled=True, connected=True, width=640, height=480)
+        outside = {"id": 1, "x": 0, "y": 0, "w": 100, "h": 480}
+        fitting = {"id": 1, "x": 0, "y": 48, "w": 192, "h": 384}
+        samples = [outside, outside, outside, fitting, outside, outside, outside,
+                   None, outside, outside, outside]
+        clock = [10.0]
+        runtime.update_state(targets=[samples[0]], detection_last_at=1)
+
+        class FakeStopEvent:
+            index = 0
+
+            def is_set(self):
+                return self.index >= len(samples)
+
+            def wait(self, _seconds):
+                self.index += 1
+                clock[0] += 0.2
+                if self.index < len(samples):
+                    runtime.update_state(
+                        targets=(
+                            [samples[self.index]] if samples[self.index] else []
+                        ),
+                        detection_last_at=self.index + 1,
+                    )
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", return_value=True
+        ) as move:
+            runtime.auto_follow_loop()
+
+        commands = [call.kwargs for call in move.call_args_list]
+        self.assertIn({"stop": True}, commands)
+        transitions = [
+            pair for pair, _ in groupby(
+                (command["pan"], command["zoom"])
+                for command in commands if "pan" in command
+            )
+        ]
+        self.assertEqual(
+            transitions,
+            [
+                (-0.15, 0), (-0.15, -0.07), (-0.15, 0), (-0.15, -0.07),
+                (-0.15, 0), (-0.15, -0.07),
+            ],
+        )
+
+    def test_zoom_pulse_waits_for_new_detection_after_pause(self):
+        pulse = app.ZoomPulse()
+        self.assertEqual(pulse.apply(0.1, 10.0, 0.2, 0.5), 0.1)
+        self.assertFalse(pulse.expire(10.19, 0.5))
+        self.assertTrue(pulse.expire(10.21, 0.5))
+        self.assertEqual(pulse.apply(0.1, 10.5, 0.2, 0.5), 0)
+        self.assertEqual(pulse.apply(-0.1, 10.72, 0.2, 0.5), -0.1)
+        self.assertEqual(pulse.apply(0.1, 10.75, 0.2, 0.5), 0)
+        self.assertEqual(pulse.apply(0.1, 11.1, 0.2, 0.5), 0)
+        self.assertEqual(pulse.apply(0.1, 11.26, 0.2, 0.5), 0.1)
+
+    def test_zoom_pulse_stops_without_a_new_detection(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            zoom_speed=0.07, zoom_pulse_ms=200, zoom_pause_ms=500,
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 100, "h": 480}],
+            detection_last_at=1,
+        )
+        clock = [10.0]
+
+        class FakeStopEvent:
+            def is_set(self):
+                return clock[0] >= 10.9
+
+            def wait(self, seconds):
+                clock[0] += seconds
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", return_value=True
+        ) as move:
+            runtime.auto_follow_loop()
+
+        commands = [call.kwargs for call in move.call_args_list]
+        self.assertEqual(
+            [(command["pan"], command["zoom"]) for command in commands],
+            [(-0.15, -0.07), (-0.15, 0)],
+        )
+
+    def test_follow_loop_waits_for_detection_after_pulse_pause(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            zoom_speed=0.07, zoom_pulse_ms=200, zoom_pause_ms=500,
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 100, "h": 480}],
+            detection_last_at=1,
+        )
+        clock = [10.0]
+        detections = iter([(10.3, 2), (10.85, 3)])
+        next_detection = [next(detections, None)]
+        commands = []
+
+        class FakeStopEvent:
+            def is_set(self):
+                return clock[0] >= 11.15
+
+            def wait(self, seconds):
+                clock[0] += seconds
+                if next_detection[0] and clock[0] >= next_detection[0][0]:
+                    runtime.update_state(detection_last_at=next_detection[0][1])
+                    next_detection[0] = next(detections, None)
+
+        def send(**kwargs):
+            commands.append((clock[0], kwargs))
+            return True
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=send
+        ):
+            runtime.auto_follow_loop()
+
+        zoom_starts = [time for time, command in commands if command.get("zoom")]
+        self.assertEqual(len(zoom_starts), 2)
+        self.assertAlmostEqual(zoom_starts[0], 10.0)
+        self.assertGreaterEqual(zoom_starts[1], 10.85)
 
     def test_target_id_survives_small_detection_movement(self):
         first = app.assign_target_ids([(100, 100, 80, 160)])

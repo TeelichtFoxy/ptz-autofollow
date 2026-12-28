@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -7,7 +8,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from native_ui import TrackingCompositionPreview
+from native_ui import NativeWindow, TrackingCompositionPreview
 
 
 class TrackingCompositionTests(unittest.TestCase):
@@ -109,6 +110,30 @@ class TrackingCompositionTests(unittest.TestCase):
         QTest.mouseClick(self.preview, Qt.MouseButton.LeftButton, pos=center)
 
         self.assertEqual(self.preview.target_frame_height, initial_height)
+
+    def test_zoom_controls_load_and_save_per_camera(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window._load_follow_form({"follow_speed": 0.08, "zoom_speed": None})
+            self.assertEqual(window.zoom_speed.value(), 0.08)
+            window._load_follow_form({
+                "zoom_tolerance_percent": 25,
+                "zoom_delay_seconds": 1.5,
+                "zoom_speed": 0.04,
+                "zoom_pulse_ms": 300,
+                "zoom_pause_ms": 700,
+            })
+            window.selected_camera_id = "camera"
+            with patch.object(window.api, "request") as request:
+                window.save_follow_settings()
+            payload = request.call_args.args[2]
+            self.assertEqual(
+                (payload["zoom_tolerance_percent"], payload["zoom_delay_seconds"], payload["zoom_speed"]),
+                (25, 1.5, 0.04),
+            )
+            self.assertEqual((payload["zoom_pulse_ms"], payload["zoom_pause_ms"]), (300, 700))
+        finally:
+            window.close()
 
 
 if __name__ == "__main__":

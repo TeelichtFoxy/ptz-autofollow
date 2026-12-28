@@ -184,10 +184,30 @@ Kanten lassen sich ziehen; das Höhen-Breiten-Verhältnis bleibt 2:1. Das orange
 Quadrat markiert die zentrierte Toleranz von 10 bis 200 Quellbildpixeln. Der
 Anker ist immer die Mitte der erkannten Person und kann nicht verschoben werden.
 Verlässt dieser Mittelpunkt das orange Quadrat, steuert die Kamera zurück zur
-Bildmitte. Der Zoom passt die erkannte Box an den roten Zielrahmen an und
-korrigiert sowohl zu große als auch zu kleine Motive. Manuelle PTZ-Tasten
-pausieren Auto-Follow. ONVIF-Presets lassen sich speichern, anfahren und als
-Rückkehrpunkt bei Zielverlust verwenden.
+Bildmitte. Überschreitet die erkannte Box die obere oder untere Kante des roten
+Rahmens über die Zoom-Toleranz hinaus, zoomt die Kamera heraus. Seitliches
+Überschreiten beeinflusst den Zoom nicht; Pan folgt der Anker-Toleranz. Ein
+automatisches Heranzoomen findet nicht statt. Manuelle PTZ-Tasten pausieren
+Auto-Follow. ONVIF-Presets lassen sich speichern, anfahren und als Rückkehrpunkt
+bei Zielverlust verwenden.
+
+Wird das ausgewählte Ziel bei aktivem Auto-Follow nicht mehr erkannt, wählt
+die App automatisch das erkannte Ziel, dessen Mittelpunkt der Bildmitte am
+nächsten liegt. Das kann eine andere Person sein; eine Identitätsprüfung
+findet nicht statt. Ist niemand zu sehen, hält die Kamera beziehungsweise
+fährt nach der eingestellten Wartezeit zum Rückkehr-Preset. Auto-Follow muss
+weiterhin zuerst manuell aktiviert werden.
+
+Für ruhigeres Zoomen lassen sich pro Kamera die Zoom-Toleranz (0–50 %), die
+Zoom-Verzögerung (0–10 Sekunden), die Zoomgeschwindigkeit, die maximale
+Impulsdauer (50–2000 ms) und die Pause (0–5000 ms) einstellen. Standardmäßig
+wird höchstens 200 ms gezoomt und danach 500 ms pausiert. Nach der Pause
+entscheidet eine neue Erkennung, ob ein weiterer Impuls nötig ist.
+Die Zoom-Toleranz ist der zulässige Überstand pro oberer oder unterer Kante,
+gemessen in Prozent der roten Rahmenhöhe. Erreicht die erkannte Box den oberen
+oder unteren Bildrand, wird trotz Toleranz herausgezoomt. Die Verzögerung
+beginnt neu, wenn der Überstand verschwindet. Schwenken und Neigen bleiben
+unabhängig davon. Die tatsächlichen Zeiten hängen auch von Netzwerk und Kamera ab.
 
 Alternativ kann der RTSP-Stream beim Start über `RTSP_URL` gesetzt werden.
 In macOS/Linux:
