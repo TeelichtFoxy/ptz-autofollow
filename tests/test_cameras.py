@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -14,6 +14,43 @@ import app
 
 
 class CameraProfileTests(unittest.TestCase):
+    def test_onvif_roundtrip_performs_fresh_requests_and_clears_failed_measurements(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera"
+        ))
+        ptz = Mock()
+        ptz.GetStatus.side_effect = [None, RuntimeError("offline")]
+        camera = Mock()
+        camera.create_media_service.return_value.GetProfiles.return_value = [Mock(token="profile")]
+        camera.create_ptz_service.return_value = ptz
+        samples = []
+
+        class FakeStopEvent:
+            stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _seconds):
+                samples.append((runtime.state.ptz_connected, runtime.state.ptz_roundtrip_ms))
+                if len(samples) == 2:
+                    self.stopped = True
+
+        runtime.stop_event = FakeStopEvent()
+        runtime.motion_lock = MagicMock()
+        with patch.object(app, "vault_unlocked", True), patch.object(
+            app, "create_ptz_connection", return_value=camera
+        ) as connect, patch("app.time.monotonic", side_effect=[10.0, 10.037, 20.0]):
+            runtime.ptz_keepalive_loop()
+        self.assertEqual(connect.call_count, 1)
+        self.assertEqual(connect.call_args.kwargs["transport"].operation_timeout, 2)
+        self.assertEqual(ptz.GetStatus.call_count, 2)
+        self.assertTrue(samples[0][0])
+        self.assertAlmostEqual(samples[0][1], 37)
+        self.assertEqual(samples[1], (False, None))
+        self.assertEqual(runtime.state.ptz_error, "offline")
+        runtime.motion_lock.__enter__.assert_not_called()
+
     def test_latest_frame_capture_releases_on_reader_thread_after_read_returns(self):
         class BlockingCapture:
             def __init__(self):
@@ -219,6 +256,49 @@ class CameraProfileTests(unittest.TestCase):
         status = first.snapshot()
         self.assertNotIn("rtsp_url", status)
         self.assertNotIn("onvif_password", status)
+
+    def test_target_smoothing_reduces_size_jumps_and_follows_sustained_movement(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        first = runtime.assign_target_ids([(100, 100, 100, 200)], 1.0)[0]
+        cropped = runtime.assign_target_ids([(100, 100, 100, 100)], 1.1)[0]
+        self.assertEqual(cropped["id"], first["id"])
+        self.assertGreater(cropped["h"], 180)
+        self.assertLess(cropped["h"], 200)
+        self.assertEqual(cropped["raw_box"]["h"], 100)
+
+        for index in range(1, 11):
+            moved = runtime.assign_target_ids([(100 + 20 * index, 100, 100, 200)], 1.1 + index * 0.2)[0]
+        self.assertEqual(moved["id"], first["id"])
+        self.assertGreater(moved["x"], 240)
+        self.assertLess(moved["x"], 300)
+
+    def test_target_smoothing_is_reset_on_loss_and_profile_change(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        first = runtime.assign_target_ids([(100, 100, 100, 200)], 1.0)[0]
+        runtime.assign_target_ids([(110, 100, 100, 200)], 1.1)
+        runtime.assign_target_ids([], 1.2)
+        new = runtime.assign_target_ids([(120, 100, 100, 200)], 1.3)[0]
+        self.assertNotEqual(first["id"], new["id"])
+        self.assertEqual(new["x"], 120)
+
+        runtime.update_profile(runtime.get_profile().model_copy(update={"tracking_mode": "face"}))
+        after_change = runtime.assign_target_ids([(130, 100, 100, 200)], 1.4)[0]
+        self.assertEqual(after_change["x"], 130)
+
+    def test_smoothing_uses_elapsed_time_not_number_of_detections(self):
+        slow = app.CameraRuntime(app.CameraProfile(id="slow", name="Langsam"))
+        fast = app.CameraRuntime(app.CameraProfile(id="fast", name="Schnell"))
+        for runtime in (slow, fast):
+            runtime.assign_target_ids([(100, 100, 100, 200)], 1.0)
+        slow_result = slow.assign_target_ids([(120, 100, 100, 100)], 1.5)[0]
+        for index in range(1, 26):
+            fast_result = fast.assign_target_ids(
+                [(120, 100, 100, 100)], 1.0 + index * 0.02
+            )[0]
+        self.assertEqual(
+            (fast_result["x"], fast_result["h"]),
+            (slow_result["x"], slow_result["h"]),
+        )
 
     def test_follow_settings_keep_tracking_active_but_connection_changes_stop_it(self):
         runtime = app.CameraRuntime(

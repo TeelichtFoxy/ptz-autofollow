@@ -4,11 +4,204 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtNetwork import QHostAddress
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QStyleFactory
 
-from native_ui import NativeWindow, TrackingCompositionPreview, network_stream_url
+from native_ui import CameraTile, NativeWindow, TrackingCompositionPreview, network_stream_url
+
+
+class NativeInteractionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = NativeWindow("http://127.0.0.1:8765", None)
+        self.window.show()
+        self.application.processEvents()
+
+    def tearDown(self):
+        self.window.close()
+
+    def _show_cameras(self):
+        self.window.camera_profiles = [
+            {
+                "id": camera_id, "name": name, "connected": True,
+                "onvif_configured": True, "width": 640, "height": 360, "fps": 30,
+                "follow_enabled": False, "targets": [],
+            }
+            for camera_id, name in (("first", "Kamera 1"), ("second", "Kamera 2"))
+        ]
+        self.window.selected_camera_id = "first"
+        self.window.stack.setCurrentWidget(self.window.dashboard)
+        self.window._refresh_camera_selector()
+        self.window._refresh_camera_tiles()
+        for tile in self.window.camera_tiles.values():
+            tile.set_frame(np.zeros((360, 640, 3), dtype=np.uint8), 1)
+        self.application.processEvents()
+
+    def test_enter_unlocks_vault_once_and_button_fits_text(self):
+        self.window._vault_status_received({"has_vault": True}, "")
+        self.application.processEvents()
+        self.window.vault_unlock_password.setText("test-password")
+        with patch.object(self.window.api, "request") as request:
+            QTest.keyClick(self.window.vault_unlock_password, Qt.Key.Key_Return)
+            QTest.keyClick(self.window.vault_unlock_password, Qt.Key.Key_Return)
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(
+            request.call_args.args[:3],
+            ("POST", "/api/vault/unlock", {"master_password": "test-password"}),
+        )
+        self.assertGreaterEqual(
+            self.window.unlock_button.height(),
+            self.window.unlock_button.fontMetrics().height() + 8,
+        )
+        request.call_args.args[3]({}, "Falsches Passwort")
+        self.assertTrue(self.window.unlock_button.isEnabled())
+        self.assertEqual(self.window.vault_error.text(), "Falsches Passwort")
+
+    def test_decoder_average_samples_each_displayed_frame_once_and_resets(self):
+        tile = CameraTile("camera")
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        tile.set_frame(frame, 10.0)
+        self.assertAlmostEqual(tile._latency_values(10.02)[1], 20)
+        self.assertAlmostEqual(tile._latency_values(10.20)[1], 20)
+        tile.set_frame(frame, 10.2)
+        self.assertAlmostEqual(tile._latency_values(10.24)[1], 30)
+        tile.set_frame(frame, 16.0)
+        self.assertAlmostEqual(tile._latency_values(16.06)[1], 60)
+        tile.set_frame(None, 0)
+        self.assertEqual(tile._latency_values(16.1), (None, None))
+        tile.set_frame(frame, 17.0)
+        self.assertAlmostEqual(tile._latency_values(17.01)[1], 10)
+
+    def test_target_click_uses_boxes_from_the_displayed_frame(self):
+        self._show_cameras()
+        tile = self.window.camera_tiles["first"]
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        tile.set_frame(frame, 2, [{"id": 9, "x": 240, "y": 120, "w": 160, "h": 120}], 9)
+        with patch.object(self.window.api, "request") as request:
+            QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=tile.image_rect.center())
+        self.assertEqual(request.call_args.args[2], {"target_id": 9})
+
+    def test_director_button_toggles_without_saving_unsaved_form_values(self):
+        self._show_cameras()
+        self.window._director_status_received({"enabled": False}, "")
+        self.window.vmix_host.setText("ungespeichert")
+        with patch.object(self.window.api, "request") as request:
+            QTest.mouseClick(self.window.director_toggle_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/director/enabled", {"enabled": True}),
+            )
+            self.assertFalse(self.window.director_toggle_button.isEnabled())
+            request.call_args.args[3]({"enabled": True}, "")
+            self.assertEqual(self.window.director_toggle_button.text(), "Auto-Director stoppen")
+            self.assertEqual(self.window.vmix_host.text(), "ungespeichert")
+
+    def test_network_api_button_shows_and_clears_generated_key(self):
+        self._show_cameras()
+        with patch.object(self.window.api, "request") as request:
+            self.window.toggle_network_api()
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/network/start", {"port": 8766}),
+            )
+            request.call_args.args[3]({"running": True, "port": 8766, "key": "test-key"}, "")
+            self.assertEqual(self.window.network_api_key.text(), "test-key")
+            self.window.rotate_network_api_key()
+            self.assertEqual(request.call_args.args[:3], ("POST", "/api/network/rotate-key", {}))
+            request.call_args.args[3]({"key": "new-key"}, "")
+            self.assertEqual(self.window.network_api_key.text(), "new-key")
+            self.window.toggle_network_api()
+            self.assertEqual(request.call_args.args[:3], ("POST", "/api/network/stop", {}))
+            request.call_args.args[3]({"running": False}, "")
+            self.assertEqual(self.window.network_api_key.text(), "")
+
+    def test_network_api_status_fits_long_list_of_addresses(self):
+        previous_style = self.application.style().objectName()
+        if "macOS" in QStyleFactory.keys():
+            self.application.setStyle("macOS")
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window.resize(1200, 700)
+            window.stack.setCurrentWidget(window.dashboard)
+            status = window.network_api_status
+            page = status.parentWidget()
+            window.tabs.setCurrentWidget(page)
+            window.show()
+            addresses = [QHostAddress(f"192.168.10.{number}") for number in range(100, 125)]
+            with patch("native_ui.QNetworkInterface.allAddresses", return_value=addresses):
+                window._network_status_received({"running": True, "port": 8766}, "")
+            self.application.processEvents()
+            self.assertGreaterEqual(status.width(), page.width() * 0.7)
+            self.assertGreaterEqual(status.height(), status.heightForWidth(status.width()))
+            self.assertIn("http://192.168.10.124:8766", status.text())
+        finally:
+            window.close()
+            self.application.setStyle(previous_style)
+
+    def test_camera_header_preview_and_target_clicks_select_correct_camera(self):
+        self._show_cameras()
+        tile = self.window.camera_tiles["second"]
+        with patch.object(self.window, "load_presets"):
+            QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=QPoint(15, 20))
+            self.assertEqual(self.window.selected_camera_id, "second")
+            self.assertTrue(tile.selected)
+            self.assertFalse(self.window.camera_tiles["first"].selected)
+
+            self.window.camera_name.setText("Ungespeicherter Name")
+            QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=tile.image_rect.center())
+            self.assertEqual(self.window.camera_name.text(), "Ungespeicherter Name")
+
+            first = self.window.camera_tiles["first"]
+            QTest.mouseClick(first, Qt.MouseButton.LeftButton, pos=first.image_rect.center())
+            self.assertEqual(self.window.selected_camera_id, "first")
+
+            camera = self.window.camera_profiles[1]
+            camera["targets"] = [{"id": 7, "x": 240, "y": 120, "w": 160, "h": 120}]
+            tile.set_camera(camera)
+            with patch.object(self.window.api, "request") as request:
+                QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=tile.image_rect.center())
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/cameras/second/target", {"target_id": 7}),
+            )
+            self.assertEqual(self.window.selected_camera_id, "second")
+
+    def test_tile_follow_button_controls_its_camera_and_allows_stop_when_disconnected(self):
+        self._show_cameras()
+        tile = self.window.camera_tiles["second"]
+        with patch.object(self.window.api, "request") as request:
+            QTest.mouseClick(tile.follow_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/cameras/second/follow", {"enabled": True}),
+            )
+            self.assertEqual(self.window.selected_camera_id, "first")
+            self.assertFalse(tile.follow_button.isEnabled())
+            QTest.mouseClick(tile.follow_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(request.call_count, 1)
+            request.call_args.args[3]({"enabled": True}, "")
+            self.assertEqual(tile.follow_button.text(), "Auto-Follow stoppen")
+
+            self.window.camera_profiles[1]["connected"] = False
+            self.window._refresh_camera_tiles()
+            self.assertTrue(tile.follow_button.isEnabled())
+            with patch.object(self.window, "load_presets"):
+                self.window.select_camera("second")
+            self.assertTrue(self.window.follow_button.isEnabled())
+            QTest.mouseClick(tile.follow_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/cameras/second/follow", {"enabled": False}),
+            )
+            request.call_args.args[3]({}, "PTZ-Stop fehlgeschlagen")
+            self.assertTrue(tile.follow_button.isEnabled())
+            self.assertIn("PTZ-Stop fehlgeschlagen", self.window.statusBar().currentMessage())
 
 
 class TrackingCompositionTests(unittest.TestCase):

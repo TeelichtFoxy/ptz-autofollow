@@ -124,6 +124,11 @@ Senders eintragen. Die App verarbeitet Video, keinen Ton. Die Videoquelle und
 enthaltene Zugangsdaten werden im verschlüsselten Tresor gespeichert; beim
 Bearbeiten erhalten leere Felder die gespeicherte Quelle.
 
+Nach der Passworteingabe lässt sich der Tresor auch mit der Eingabetaste
+entsperren. Ein Klick auf eine Kamera-Vorschau oder deren Namensleiste wählt
+die Kamera aus; ein Klick auf eine erkannte Person wählt zusätzlich das Ziel.
+Auto-Follow kann direkt in jeder Kamera-Kachel gestartet oder gestoppt werden.
+
 | Quelle | Eingaben und Funktion |
 | --- | --- |
 | RTSP | RTSP-URL der Kamera |
@@ -167,8 +172,72 @@ außerhalb des Einflusses der App.
 Die Leistungseinstellungen bieten CPU und verfügbare ONNX-Runtime-Anbieter an,
 zum Beispiel Apple GPU/Neural Engine über Core ML, CUDA-Geräte oder DirectML.
 Welche Auswahl erscheint, hängt von Runtime, Treibern und GPU ab. YuNet für
-Gesicht/Kopfausrichtung läuft derzeit auf der CPU. Die Anzeige „App-intern ab
-Decoder“ misst nicht die Kamera- oder Netzwerkpufferung.
+Gesicht/Kopfausrichtung läuft derzeit auf der CPU. Die Anzeige „App ab
+Decoder“ zeigt das aktuelle Alter des angezeigten Bildes und den Durchschnitt
+der angezeigten Bilder der letzten fünf Sekunden. Sie misst nicht die Kamera-
+oder Netzwerkpufferung.
+
+Die Vorschau jeder Kamera zeigt außerdem die ONVIF-Rundlaufzeit: die Dauer
+einer `GetStatus`-Anfrage vom Programm zur Kamera und zurück. Die Prüfung
+erfolgt alle zehn Sekunden über eine separate Verbindung, damit sie PTZ-Befehle
+nicht blockiert. Ein fehlgeschlagener oder nicht unterstützter Statusabruf wird
+als Fehler statt als Latenz angezeigt. Diese Messung ist weder ein Netzwerk-Ping
+noch die Zeit bis zur sichtbaren Kamerabewegung im Videobild.
+
+## Netzwerk-API
+
+Nach dem Entsperren kann im Tab **Netzwerk-API** ein separater Dienst gestartet
+werden (Standardport 8766). Er läuft nur bei laufender App und wird beim
+Sperren des Tresors beendet. Der API-Schlüssel wird im verschlüsselten Tresor
+gespeichert, beim Start angezeigt und kann dort erneuert werden. Ein erneuerter
+Schlüssel macht den bisherigen sofort ungültig.
+
+**Sicherheit:** Die Verbindung verwendet HTTP ohne Verschlüsselung. API-Schlüssel
+und übertragene Daten können im Netzwerk mitgelesen werden. Nur in einem
+vertrauenswürdigen LAN verwenden, nicht per Router-Portfreigabe ins Internet
+stellen. Zugelassen sind IPv4-Loopback sowie die privaten Bereiche 10/8,
+172.16/12 und 192.168/16; andere Quelladressen werden abgelehnt. Die interne
+Desktop-API bleibt davon getrennt und nur lokal erreichbar.
+
+Jede Anfrage an die Netzwerk-API benötigt den Header `X-API-Key`. Die Kamera-ID
+liefert `GET /v1/cameras`. Verfügbar sind:
+
+| Methode und Pfad | Funktion |
+| --- | --- |
+| `GET /v1/cameras` | Kameras und Status abrufen |
+| `GET /v1/cameras/{id}/status` | Status und ONVIF-Rundlaufzeit einer Kamera |
+| `PATCH /v1/cameras/{id}/settings` | Kamera-Tracking-, Follow-, Zoom- und vMix-Zuordnungseinstellungen ändern |
+| `POST /v1/cameras/{id}/target` | Ziel wählen: `{"target_id": 1}` |
+| `POST /v1/cameras/{id}/follow` | Auto-Follow starten/stoppen: `{"enabled": true}` |
+| `GET` / `PUT /v1/director` | Director-Status abrufen bzw. Einstellungen speichern |
+| `POST /v1/director/enabled` | Auto-Director starten/stoppen: `{"enabled": true}` |
+| `GET` / `PUT /v1/inference` | Rechengerät abrufen bzw. setzen |
+
+Beim Ändern der Kameraeinstellungen werden nur angegebene Felder geändert,
+zum Beispiel `{"follow_speed": 0.6, "detection_interval_ms": 100}`. Unterstützt
+werden `name`, `tracking_mode`, `detection_interval_ms`, `person_model_id`,
+`vmix_fullscreen_input`, `vmix_presentation_input`, `target_frame_height`,
+`center_tolerance_px`, `follow_speed`, `zoom_tolerance_percent`,
+`zoom_delay_seconds`, `zoom_speed`, `zoom_pulse_ms`, `zoom_pause_ms`,
+`lost_target_action`, `lost_target_delay_seconds` und `preset_token`.
+`PUT /v1/director` erwartet die vollständigen Director-Einstellungen
+`enabled`, `vmix_host`, `vmix_port` und `switch_dwell_ms`; zum bloßen
+Starten/Stoppen den gesonderten `/enabled`-Endpunkt verwenden. Die
+Netzwerk-API bietet keinen Zugriff auf Tresoroperationen, Stream-URLs oder
+Kamera-Passwörter; diese werden weiterhin lokal verwaltet. Fehlerdetails der
+Kameras sind aus Sicherheitsgründen nur in der App sichtbar. Auto-Follow benötigt
+wie in der Oberfläche eine verbundene Kamera und ein ausgewähltes Ziel.
+
+Beispiel mit einem separat gesetzten Umgebungswert `PTZ_API_KEY`:
+
+```bash
+curl -H "X-API-Key: $PTZ_API_KEY" http://192.168.1.10:8766/v1/cameras
+curl -X POST -H "X-API-Key: $PTZ_API_KEY" -H "Content-Type: application/json" \
+  -d '{"enabled":true}' http://192.168.1.10:8766/v1/director/enabled
+```
+
+IP-Adresse und Schlüssel müssen an die eigene Installation angepasst und der
+Schlüssel vertraulich behandelt werden.
 
 ## vMix Auto-Director
 
@@ -177,7 +246,8 @@ jede Kamera lassen sich ein Full-Screen- und ein Presentation-PGM-Input
 zuordnen. Der Director schneidet nur, wenn der aktuelle PGM-Input zu einer
 zugeordneten Szene gehört, und behält deren Szenentyp beim Wechsel bei. Andere
 PGM-Inputs, etwa Liedtexte oder Videos, werden nicht automatisch übernommen.
-Der Director ist standardmäßig ausgeschaltet und lässt sich global aktivieren.
+Der Director ist standardmäßig ausgeschaltet und lässt sich global im vMix-Tab
+oder mit dem Knopf über den Kameravorschauen starten und stoppen.
 
 Die Umschaltverzögerung ist von 50 bis 5000 ms einstellbar. YuNet schätzt
 zusätzlich zur Bildkomposition die horizontale Kopfausrichtung; echte
@@ -224,18 +294,28 @@ erst nach manuellem Aktivieren. In der 16:9-Silhouettenvorschau umrahmt ein
 roter, mittig fixierter Zielrahmen die gewünschte Personengröße. Seine vier
 Kanten lassen sich ziehen; das Höhen-Breiten-Verhältnis bleibt 2:1. Das orange
 Quadrat markiert die zentrierte Toleranz von 10 bis 200 Quellbildpixeln. Der
-Anker ist immer die Mitte der erkannten Person und kann nicht verschoben werden.
+Anker ist immer die Mitte der geglätteten Personenbox und kann nicht verschoben
+werden. Kurzzeitige Sprünge von Position und Größe werden pro erkanntem Ziel
+gedämpft; bei einer neuen Ziel-ID beginnt deren Glättung neu. Die
+Glättung kann Bewegungen etwas verzögern und verdeckte Körperteile nicht
+zuverlässig rekonstruieren.
 Verlässt dieser Mittelpunkt das orange Quadrat, steuert die Kamera zurück zur
 Bildmitte. Überschreitet die erkannte Box die obere oder untere Kante des roten
-Rahmens über die Zoom-Toleranz hinaus, zoomt die Kamera heraus. Seitliches
+Rahmens über die Zoom-Toleranz hinaus, zoomt die Kamera heraus. Dafür wird die
+aktuelle ungeglättete Erkennung verwendet, damit ein Bildrand nicht verzögert
+reagiert. Seitliches
 Überschreiten beeinflusst den Zoom nicht; Pan folgt der Anker-Toleranz. Ein
 automatisches Heranzoomen findet nicht statt. Manuelle PTZ-Tasten pausieren
 Auto-Follow. ONVIF-Presets lassen sich speichern, anfahren und als Rückkehrpunkt
 bei Zielverlust verwenden.
 
 Die Schwenk-/Neigegeschwindigkeit für Auto-Follow ist von 1–100 % einstellbar
-(ONVIF-Wert 0,01–1,00); voreingestellt sind 15 %. Die tatsächliche Bewegung
-hängt von der Kamera ab. Die Zoomgeschwindigkeit wird separat eingestellt.
+(ONVIF-Höchstwert 0,01–1,00); voreingestellt sind 15 %. Mit kleiner werdendem
+Abstand zur Toleranz wird langsamer und in kürzeren Impulsen nachgeführt.
+Die angestrebte Impulsdauer beträgt abhängig vom Abstand 80–300 ms; danach
+wartet die App mindestens 100 ms und auf ein neu empfangenes Bild mit Erkennung.
+Die tatsächlichen Zeiten und Bewegungen hängen von Kamera, Netzwerk und
+Streamverzögerung ab. Die Zoomgeschwindigkeit wird separat eingestellt.
 
 Wird das ausgewählte Ziel bei aktivem Auto-Follow nicht mehr erkannt, wählt
 die App automatisch das erkannte Ziel, dessen Mittelpunkt der Bildmitte am

@@ -36,6 +36,7 @@ class VaultTests(unittest.TestCase):
         settings = app.VaultSettings(
             rtsp_url="rtsp://operator:sensitive@camera/stream",
             onvif_password="private-onvif-password",
+            network_api_key="A" * 43,
         ).model_dump()
         salt = b"vault-test-salt!"
         key = app.derive_vault_key("a-long-test-password", salt)
@@ -45,6 +46,7 @@ class VaultTests(unittest.TestCase):
         stored = app.VAULT_PATH.read_text(encoding="utf-8")
         self.assertNotIn("sensitive", stored)
         self.assertNotIn("private-onvif-password", stored)
+        self.assertNotIn("A" * 43, stored)
         loaded, loaded_key, loaded_salt = app.decrypt_vault("a-long-test-password")
         self.assertEqual(loaded, settings)
         self.assertEqual(loaded_key, key)

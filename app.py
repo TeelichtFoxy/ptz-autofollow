@@ -4,6 +4,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 import ssl
@@ -36,6 +37,7 @@ from director import (
     face_frontalness,
     fetch_vmix_status,
 )
+from remote_api import RemoteApiServer
 from stream_capture import FFmpegStreamCapture, ffmpeg_path
 
 os.environ.setdefault(
@@ -67,6 +69,7 @@ VAULT_PATH = CONFIG_ROOT / "ptz-rtsp-autofollow" / "vault.json"
 VAULT_ITERATIONS = 600_000
 DEFAULT_PERSON_MODEL_ID = "yolo11n"
 PREVIEW_INTERVAL_SECONDS = 1 / 20
+TARGET_SMOOTHING_SECONDS = 0.6
 RTSP_OPEN_TIMEOUT_MS = 5_000
 RTSP_READ_TIMEOUT_MS = 5_000
 NATIVE_DESKTOP = os.getenv("PTZ_NATIVE_DESKTOP") == "1"
@@ -287,6 +290,7 @@ class VaultSettings(BaseModel):
     legacy_imported: bool = False
     cameras: list[CameraProfile] = Field(default_factory=list, max_length=MAX_CAMERAS)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
+    network_api_key: str = Field(default="", pattern=r"^([A-Za-z0-9_-]{43})?$")
 
     @model_validator(mode="after")
     def migrate_legacy_camera(self):
@@ -372,6 +376,10 @@ class VaultDeleteRequest(VaultPasswordCheck):
     pass
 
 
+class NetworkApiStart(BaseModel):
+    port: int = Field(default=8766, ge=1, le=65535)
+
+
 @dataclass
 class CameraState:
     connected: bool = False
@@ -385,6 +393,7 @@ class CameraState:
     detection_cycle_ms: float = 0
     detection_runs: int = 0
     detection_last_at: float = 0
+    detection_frame_received_at: float = 0
     detection_error: str = ""
     targets: list = field(default_factory=list)
     head_pose_score: float = 0.0
@@ -397,6 +406,7 @@ class CameraState:
     ptz_connected: bool = False
     ptz_error: str = ""
     ptz_last_check_at: float = 0
+    ptz_roundtrip_ms: float | None = None
 
 
 app = FastAPI(title="PTZ Autofollow")
@@ -878,6 +888,21 @@ async def update_director_settings(settings: DirectorSettings):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     with vault_lock:
+        if not vault_unlocked:
+            raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+        saved_settings = vault_data.copy()
+        saved_settings["director"] = settings.model_dump()
+        saved = persist_vault_settings(saved_settings)
+        apply_vault_settings(saved)
+    return director_runtime.snapshot()
+
+
+@app.post("/api/director/enabled")
+async def toggle_director(toggle: FollowToggle):
+    with vault_lock:
+        if not vault_unlocked:
+            raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+        settings = director_runtime.get_settings().model_copy(update={"enabled": toggle.enabled})
         saved_settings = vault_data.copy()
         saved_settings["director"] = settings.model_dump()
         saved = persist_vault_settings(saved_settings)
@@ -1422,23 +1447,28 @@ async def change_vault_password(request: VaultPasswordChange):
 
 @app.post("/api/vault/lock")
 async def lock_vault():
-    with vault_lock:
-        if not vault_unlocked:
-            return {"ok": True}
-        stop_error = clear_unlocked_settings()
-        return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
+    with remote_api_lifecycle_lock:
+        stop_network_api()
+        with vault_lock:
+            if not vault_unlocked:
+                return {"ok": True}
+            stop_error = clear_unlocked_settings()
+            return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
 
 
 @app.post("/api/vault/delete")
 async def delete_vault(request: VaultDeleteRequest):
-    with vault_lock:
-        verify_master_password(request.master_password)
-        try:
-            VAULT_PATH.unlink()
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Tresor konnte nicht gelöscht werden: {exc}") from exc
-        stop_error = clear_unlocked_settings()
-        return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
+    with remote_api_lifecycle_lock:
+        with vault_lock:
+            verify_master_password(request.master_password)
+        stop_network_api()
+        with vault_lock:
+            try:
+                VAULT_PATH.unlink()
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Tresor konnte nicht gelöscht werden: {exc}") from exc
+            stop_error = clear_unlocked_settings()
+            return {"ok": True, "warning": f"PTZ-Stop fehlgeschlagen: {stop_error}" if stop_error else ""}
 
 
 def record_detection(people, duration_ms, cycle_ms, targets):
@@ -2013,6 +2043,25 @@ def follow_velocity(target, width, height, zone, speed):
     return pan, tilt, zoom
 
 
+def camera_follow_error(target, width, height, center_tolerance_px):
+    tolerance = center_tolerance_px / 2
+
+    def axis_error(offset, half_size):
+        distance = abs(offset) - tolerance
+        if distance <= 0:
+            return 0
+        return min(1.0, distance / max(half_size - tolerance, 1)) * (
+            1 if offset > 0 else -1
+        )
+
+    half_width = max(width, 1) / 2
+    half_height = max(height, 1) / 2
+    return (
+        axis_error(target["x"] + target["w"] / 2 - half_width, half_width),
+        axis_error(target["y"] + target["h"] / 2 - half_height, half_height),
+    )
+
+
 def camera_follow_velocity(
     target,
     width,
@@ -2023,37 +2072,69 @@ def camera_follow_velocity(
     zoom_tolerance_percent=10,
     zoom_speed=None,
 ):
-    image_width = max(width, 1)
     image_height = max(height, 1)
-    target_center_x = target["x"] + target["w"] / 2
-    target_center_y = target["y"] + target["h"] / 2
-    tolerance = center_tolerance_px / 2
-    pan = (
-        -speed if target_center_x < image_width / 2 - tolerance
-        else speed if target_center_x > image_width / 2 + tolerance
-        else 0
-    )
-    tilt = (
-        speed if target_center_y < image_height / 2 - tolerance
-        else -speed if target_center_y > image_height / 2 + tolerance
-        else 0
-    )
+    error_x, error_y = camera_follow_error(target, width, height, center_tolerance_px)
+
+    def axis_speed(error):
+        if not error:
+            return 0
+        minimum = min(speed, max(0.01, speed * 0.2))
+        return (minimum + (speed - minimum) * abs(error)) * (1 if error > 0 else -1)
+
+    pan = axis_speed(error_x)
+    tilt = -axis_speed(error_y)
 
     desired_height = target_frame_height * image_height
     frame_top = (image_height - desired_height) / 2
     frame_bottom = (image_height + desired_height) / 2
     zoom_tolerance = desired_height * zoom_tolerance_percent / 100
     zoom_rate = min(speed, 0.15) if zoom_speed is None else zoom_speed
+    zoom_target = target.get("raw_box", target)
     zoom = (
         -zoom_rate if (
-            target["y"] < frame_top - zoom_tolerance
-            or target["y"] + target["h"] > frame_bottom + zoom_tolerance
-            or (target["y"] <= 0 and frame_top > 0)
-            or (target["y"] + target["h"] >= image_height and frame_bottom < image_height)
+            zoom_target["y"] < frame_top - zoom_tolerance
+            or zoom_target["y"] + zoom_target["h"] > frame_bottom + zoom_tolerance
+            or (zoom_target["y"] <= 0 and frame_top > 0)
+            or (zoom_target["y"] + zoom_target["h"] >= image_height and frame_bottom < image_height)
         )
         else 0
     )
     return pan, tilt, zoom
+
+
+class PanTiltPulse:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.pan = 0
+        self.tilt = 0
+        self.deadline = 0
+        self.ready_at = 0
+        self.stop_pending = False
+
+    def expire(self, now):
+        if (self.pan or self.tilt) and now >= self.deadline:
+            self.pan = self.tilt = 0
+            self.stop_pending = True
+            return True
+        return False
+
+    def apply(self, pan, tilt, distance, now, frame_received_at):
+        if self.pan or self.tilt:
+            self.pan = self.pan if self.pan * pan > 0 else 0
+            self.tilt = self.tilt if self.tilt * tilt > 0 else 0
+            if not self.pan and not self.tilt:
+                self.stop_pending = True
+        elif not self.stop_pending and frame_received_at > self.ready_at and (pan or tilt):
+            self.pan, self.tilt = pan, tilt
+            self.deadline = now + 0.08 + 0.22 * distance
+        return self.pan, self.tilt
+
+    def stopped(self, now):
+        if self.stop_pending:
+            self.stop_pending = False
+            self.ready_at = now + 0.1
 
 
 class ZoomDelay:
@@ -2184,6 +2265,8 @@ class CameraRuntime:
         self.frame_lock = threading.Lock()
         self.native_preview_frame = None
         self.native_preview_received_at = 0.0
+        self.native_preview_targets = None
+        self.native_preview_selected = None
         self.director_frame = None
         self.director_frame_at = 0.0
         self.director_frame_lock = threading.Lock()
@@ -2241,6 +2324,8 @@ class CameraRuntime:
                 self.frame = None
                 self.native_preview_frame = None
                 self.native_preview_received_at = 0.0
+                self.native_preview_targets = None
+                self.native_preview_selected = None
             with self.state_lock:
                 self.state.connected = False
                 self.state.error = ""
@@ -2261,6 +2346,7 @@ class CameraRuntime:
             with self.state_lock:
                 self.state.ptz_connected = False
                 self.state.ptz_error = "Verbindung wird geprüft"
+                self.state.ptz_roundtrip_ms = None
         if detection_changed:
             with self.track_lock:
                 self.tracks.clear()
@@ -2312,6 +2398,8 @@ class CameraRuntime:
             self.frame = None
             self.native_preview_frame = None
             self.native_preview_received_at = 0.0
+            self.native_preview_targets = None
+            self.native_preview_selected = None
         for thread in self.threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=2)
@@ -2356,7 +2444,12 @@ class CameraRuntime:
 
     def get_native_preview(self):
         with self.frame_lock:
-            return self.native_preview_frame, self.native_preview_received_at
+            return (
+                self.native_preview_frame,
+                self.native_preview_received_at,
+                self.native_preview_targets,
+                self.native_preview_selected,
+            )
 
     def get_director_target_bounds(self):
         profile = self.get_profile()
@@ -2382,7 +2475,9 @@ class CameraRuntime:
             target["h"] / height,
         )
 
-    def assign_target_ids(self, boxes):
+    def assign_target_ids(self, boxes, frame_received_at=None):
+        if frame_received_at is None:
+            frame_received_at = time.monotonic()
         with self.track_lock:
             unmatched = set(range(len(self.tracks)))
             targets = []
@@ -2397,18 +2492,32 @@ class CameraRuntime:
                 if best_index is None:
                     target_id = self.next_target_id
                     self.next_target_id += 1
+                    smoothed_box = tuple(float(value) for value in box)
                 else:
-                    target_id = self.tracks[best_index]["id"]
+                    previous = self.tracks[best_index]
+                    target_id = previous["id"]
                     unmatched.remove(best_index)
-                targets.append({"id": target_id, "box": box})
+                    elapsed = frame_received_at - previous["frame_received_at"]
+                    if elapsed <= 0:
+                        smoothed_box = tuple(float(value) for value in box)
+                    else:
+                        alpha = -math.expm1(-elapsed / TARGET_SMOOTHING_SECONDS)
+                        smoothed_box = tuple(
+                            old + alpha * (new - old)
+                            for old, new in zip(previous["smoothed_box"], box)
+                        )
+                targets.append({
+                    "id": target_id,
+                    "box": box,
+                    "smoothed_box": smoothed_box,
+                    "frame_received_at": frame_received_at,
+                })
             self.tracks = targets
             return [
                 {
                     "id": target["id"],
-                    "x": target["box"][0],
-                    "y": target["box"][1],
-                    "w": target["box"][2],
-                    "h": target["box"][3],
+                    **dict(zip(("x", "y", "w", "h"), map(round, target["smoothed_box"]))),
+                    "raw_box": dict(zip(("x", "y", "w", "h"), target["box"])),
                 }
                 for target in targets
             ]
@@ -2543,6 +2652,8 @@ class CameraRuntime:
                     self.frame = None
                     self.native_preview_frame = None
                     self.native_preview_received_at = 0.0
+                    self.native_preview_targets = None
+                    self.native_preview_selected = None
                 with self.track_lock:
                     self.tracks.clear()
                 previous_detection_at = 0
@@ -2605,7 +2716,7 @@ class CameraRuntime:
                     next_detection_at = time.monotonic() + 5
                 else:
                     detection_finished_at = time.monotonic()
-                    targets = self.assign_target_ids(boxes)
+                    targets = self.assign_target_ids(boxes, frame_received_at)
                     self.update_state(
                         people=len(boxes),
                         detection_duration_ms=(detection_finished_at - detection_started_at) * 1000,
@@ -2614,6 +2725,7 @@ class CameraRuntime:
                         else 0,
                         detection_runs=self.state.detection_runs + 1,
                         detection_last_at=time.time(),
+                        detection_frame_received_at=frame_received_at,
                         targets=targets,
                         detection_error="",
                     )
@@ -2631,20 +2743,21 @@ class CameraRuntime:
                 "upper_body": "Oberkörper",
                 "face": "Kopf",
             }[profile.tracking_mode]
-            for target in targets_to_draw:
-                x, y, w, h = target["x"], target["y"], target["w"], target["h"]
-                color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
-                cv2.rectangle(frame, (x, y), (x + w, y + h), color, 3)
-                cv2.putText(
-                    frame,
-                    f"{mode_label} #{target['id']}",
-                    (x, max(y - 8, 20)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    color,
-                    2,
-                    cv2.LINE_AA,
-                )
+            if not NATIVE_DESKTOP:
+                for target in targets_to_draw:
+                    x, y, w, h = target["x"], target["y"], target["w"], target["h"]
+                    color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
+                    cv2.rectangle(frame, (x, y), (x + w, y + h), color, 3)
+                    cv2.putText(
+                        frame,
+                        f"{mode_label} #{target['id']}",
+                        (x, max(y - 8, 20)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        color,
+                        2,
+                        cv2.LINE_AA,
+                    )
             preview_at = time.monotonic()
             if preview_at >= next_preview_at:
                 preview = frame
@@ -2661,6 +2774,8 @@ class CameraRuntime:
                 with self.frame_lock:
                     self.native_preview_frame = preview
                     self.native_preview_received_at = frame_received_at
+                    self.native_preview_targets = targets_to_draw
+                    self.native_preview_selected = selected
                 if not NATIVE_DESKTOP:
                     ok, encoded = cv2.imencode(
                         ".jpg",
@@ -2767,28 +2882,60 @@ class CameraRuntime:
             ]
 
     def ptz_keepalive_loop(self):
+        from zeep.transports import Transport
+
+        probe = None
+        probe_key = None
         while not self.stop_event.is_set():
             profile = self.get_profile()
             if vault_unlocked and profile.onvif_host:
+                config_key = (
+                    profile.onvif_host, profile.onvif_port,
+                    profile.onvif_username, profile.onvif_password,
+                )
                 try:
-                    with self.motion_lock:
-                        self.ptz_context()
-                    self.update_state(
-                        ptz_connected=True,
-                        ptz_error="",
-                        ptz_last_check_at=time.time(),
+                    if probe is None or probe_key != config_key:
+                        camera = create_ptz_connection(
+                            profile, transport=Transport(timeout=2, operation_timeout=2)
+                        )
+                        profiles = camera.create_media_service().GetProfiles()
+                        if not profiles:
+                            raise RuntimeError("Kamera hat keine Medienprofile")
+                        probe = (camera.create_ptz_service(), profiles[0].token)
+                        probe_key = config_key
+                    ptz, token = probe
+                    request = ptz.create_type("GetStatus")
+                    request.ProfileToken = token
+                    started = time.monotonic()
+                    ptz.GetStatus(request)
+                    elapsed_ms = (time.monotonic() - started) * 1000
+                    changes = dict(
+                        ptz_connected=True, ptz_error="",
+                        ptz_last_check_at=time.time(), ptz_roundtrip_ms=elapsed_ms,
                     )
                 except Exception as exc:
-                    self.update_state(
-                        ptz_connected=False,
-                        ptz_error=str(exc),
-                        ptz_last_check_at=time.time(),
+                    probe = None
+                    probe_key = None
+                    changes = dict(
+                        ptz_connected=False, ptz_error=str(exc),
+                        ptz_last_check_at=time.time(), ptz_roundtrip_ms=None,
                     )
+                with self.profile_lock:
+                    current = self.profile
+                    current_key = (
+                        current.onvif_host, current.onvif_port,
+                        current.onvif_username, current.onvif_password,
+                    )
+                    if current_key == config_key and not self.stop_event.is_set():
+                        self.update_state(**changes)
             else:
+                probe = None
+                probe_key = None
                 self.update_state(
                     ptz_connected=False,
                     ptz_error="Tresor gesperrt" if not vault_unlocked else "Nicht konfiguriert",
                     ptz_last_check_at=time.time(),
+                    ptz_roundtrip_ms=None,
                 )
             self.stop_event.wait(10)
 
@@ -2798,6 +2945,7 @@ class CameraRuntime:
         last_evaluated_detection_at = 0
         lost_since = None
         preset_returned = False
+        pan_tilt_pulse = PanTiltPulse()
         zoom_delay = ZoomDelay()
         zoom_pulse = ZoomPulse()
         zoom_context = None
@@ -2809,9 +2957,11 @@ class CameraRuntime:
                 width, height = self.state.width, self.state.height
                 targets = [target.copy() for target in self.state.targets]
                 detection_at = self.state.detection_last_at
+                detection_frame_at = self.state.detection_frame_received_at
             with self.follow_lock:
                 target_id = self.selected_target_id
             if not enabled:
+                pan_tilt_pulse.reset()
                 zoom_delay.reset()
                 zoom_pulse.reset()
                 zoom_context = None
@@ -2822,6 +2972,7 @@ class CameraRuntime:
                 self.stop_event.wait(0.2)
                 continue
             if not connected or not profile.onvif_host:
+                pan_tilt_pulse.reset()
                 zoom_delay.reset()
                 zoom_pulse.reset()
                 zoom_context = None
@@ -2842,6 +2993,7 @@ class CameraRuntime:
                     target_id = target["id"]
                     reselected = True
             if target is None:
+                pan_tilt_pulse.reset()
                 zoom_delay.reset()
                 zoom_pulse.reset()
                 zoom_context = None
@@ -2893,16 +3045,20 @@ class CameraRuntime:
                     last_velocity = None
                     continue
                 last_velocity = None
+                pan_tilt_pulse.reset()
                 zoom_delay.reset()
                 zoom_pulse.reset()
                 zoom_context = None
             lost_since = None
             preset_returned = False
             now = time.monotonic()
-            pulse_expired = zoom_pulse.expire(now, profile.zoom_pause_ms / 1000)
+            pan_tilt_expired = pan_tilt_pulse.expire(now)
+            zoom_expired = zoom_pulse.expire(now, profile.zoom_pause_ms / 1000)
             new_detection = detection_at > last_evaluated_detection_at
-            if not new_detection and not pulse_expired:
+            if not new_detection and not pan_tilt_expired and not zoom_expired:
                 wait = 0.05
+                if pan_tilt_pulse.pan or pan_tilt_pulse.tilt:
+                    wait = min(wait, max(0.001, pan_tilt_pulse.deadline - now))
                 if zoom_pulse.zoom:
                     wait = min(wait, max(0.001, zoom_pulse.deadline - now))
                 self.stop_event.wait(wait)
@@ -2935,27 +3091,48 @@ class CameraRuntime:
                 requested_zoom = zoom_delay.apply(
                     velocity[2], profile.zoom_delay_seconds, now
                 )
+                error = camera_follow_error(
+                    target, width, height, profile.center_tolerance_px
+                )
+                pan, tilt = pan_tilt_pulse.apply(
+                    velocity[0], velocity[1], max(abs(error[0]), abs(error[1])),
+                    now, detection_frame_at,
+                )
                 zoom = (
-                    0 if pulse_expired else zoom_pulse.apply(
+                    0 if zoom_expired else zoom_pulse.apply(
                         requested_zoom,
                         now,
                         profile.zoom_pulse_ms / 1000,
                         profile.zoom_pause_ms / 1000,
                     )
                 )
-                velocity = (velocity[0], velocity[1], zoom)
+                velocity = (pan, tilt, zoom)
             else:
-                velocity = (last_velocity[0], last_velocity[1], 0)
-            zoom_changed = last_velocity is not None and velocity[2] != last_velocity[2]
-            if velocity == (0, 0, 0) or zoom_changed or now - last_command_at >= 0.35:
+                velocity = (pan_tilt_pulse.pan, pan_tilt_pulse.tilt, zoom_pulse.zoom)
+            waiting_for_frame = pan_tilt_pulse.stop_pending or (
+                pan_tilt_pulse.ready_at > 0
+                and detection_frame_at <= pan_tilt_pulse.ready_at
+            )
+            if (
+                velocity != last_velocity
+                or pan_tilt_pulse.stop_pending
+                or (velocity != (0, 0, 0) and now - last_command_at >= 0.35)
+            ):
                 try:
                     if velocity == (0, 0, 0):
-                        if last_velocity is not None:
+                        if last_velocity not in (None, (0, 0, 0)):
                             if not self.perform_auto_ptz(stop=True):
                                 last_velocity = None
+                                pan_tilt_pulse.reset()
                                 zoom_pulse.reset()
                                 continue
-                        self.update_state(follow_state="Ziel innerhalb der Toleranzen", follow_error="")
+                        self.update_state(
+                            follow_state=(
+                                "Wartet auf neue Erkennung" if waiting_for_frame
+                                else "Ziel innerhalb der Toleranzen"
+                            ),
+                            follow_error="",
+                        )
                     else:
                         if not self.perform_auto_ptz(
                             pan=velocity[0],
@@ -2963,6 +3140,7 @@ class CameraRuntime:
                             zoom=velocity[2],
                         ):
                             last_velocity = None
+                            pan_tilt_pulse.reset()
                             zoom_pulse.reset()
                             continue
                         self.update_state(
@@ -2971,6 +3149,7 @@ class CameraRuntime:
                         )
                     last_velocity = velocity
                     last_command_at = time.monotonic()
+                    pan_tilt_pulse.stopped(last_command_at)
                 except Exception as exc:
                     LOGGER.exception("Auto-Follow konnte PTZ nicht steuern")
                     self.update_state(
@@ -2979,7 +3158,16 @@ class CameraRuntime:
                         follow_error=str(exc),
                     )
                     last_velocity = None
+                    pan_tilt_pulse.reset()
                     zoom_pulse.reset()
+            elif new_detection and velocity == (0, 0, 0):
+                self.update_state(
+                    follow_state=(
+                        "Wartet auf neue Erkennung" if waiting_for_frame
+                        else "Ziel innerhalb der Toleranzen"
+                    ),
+                    follow_error="",
+                )
             self.stop_event.wait(0.05)
 
 
@@ -3562,6 +3750,10 @@ async def startup():
 @app.on_event("shutdown")
 async def shutdown():
     global capture
+    try:
+        stop_network_api()
+    except HTTPException:
+        LOGGER.exception("Netzwerk-API konnte beim Beenden nicht gestoppt werden")
     stop_capture.set()
     director_runtime.stop()
     stop_camera_runtimes()
@@ -3668,7 +3860,7 @@ async def set_config(config: CameraConfig):
     return {"ok": True}
 
 
-def create_ptz_connection(profile):
+def create_ptz_connection(profile, transport=None):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     if not profile.onvif_host:
@@ -3682,15 +3874,14 @@ def create_ptz_connection(profile):
         ) from exc
 
     host = profile.onvif_host.replace("http://", "").replace("https://", "").rstrip("/")
+    options = {}
     if getattr(sys, "frozen", False):
-        return ONVIFCamera(
-            host,
-            profile.onvif_port,
-            profile.onvif_username,
-            profile.onvif_password,
-            wsdl_dir=str(resource_path("wsdl")),
-        )
-    return ONVIFCamera(host, profile.onvif_port, profile.onvif_username, profile.onvif_password)
+        options["wsdl_dir"] = str(resource_path("wsdl"))
+    if transport is not None:
+        options["transport"] = transport
+    return ONVIFCamera(
+        host, profile.onvif_port, profile.onvif_username, profile.onvif_password, **options
+    )
 
 
 def ptz_connect():
@@ -3968,6 +4159,65 @@ async def video_stream():
         generate(),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
+
+
+remote_api_lifecycle_lock = threading.RLock()
+remote_api_server = RemoteApiServer(sys.modules[__name__])
+
+
+def stop_network_api():
+    try:
+        remote_api_server.stop()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/network/status")
+def network_api_status():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    return remote_api_server.status()
+
+
+@app.post("/api/network/start")
+def start_network_api(request: NetworkApiStart):
+    with remote_api_lifecycle_lock:
+        with vault_lock:
+            if not vault_unlocked:
+                raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+            key = VaultSettings.model_validate(vault_data).network_api_key
+            if not key:
+                key = secrets.token_urlsafe(32)
+                persist_vault_settings({**vault_data, "network_api_key": key})
+            try:
+                result = remote_api_server.start(request.port, key)
+            except (OSError, RuntimeError) as exc:
+                raise HTTPException(status_code=503, detail=f"Netzwerk-API: {exc}") from exc
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/network/rotate-key")
+def rotate_network_api_key():
+    with remote_api_lifecycle_lock:
+        with vault_lock:
+            if not vault_unlocked:
+                raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+            if not remote_api_server.status()["running"]:
+                raise HTTPException(status_code=409, detail="Netzwerk-API ist nicht gestartet")
+            key = secrets.token_urlsafe(32)
+            persist_vault_settings({**vault_data, "network_api_key": key})
+            try:
+                remote_api_server.replace_key(key)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return JSONResponse({"key": key}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/network/stop")
+def stop_network_api_endpoint():
+    with remote_api_lifecycle_lock:
+        stop_network_api()
+    return {"running": False}
 
 
 if __name__ == "__main__":

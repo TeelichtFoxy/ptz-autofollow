@@ -5,13 +5,14 @@ import json
 import re
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtCore import QPointF, QRect, QRectF
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkInterface, QNetworkRequest
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -39,6 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from stream_capture import MAX_SDP_BYTES
+from remote_api import ALLOWED_NETWORKS
 
 
 def network_stream_url(protocol, address, port):
@@ -94,6 +97,7 @@ class ApiClient:
 class CameraTile(QWidget):
     activated = Signal(str)
     target_activated = Signal(str, int)
+    follow_requested = Signal(str)
 
     def __init__(self, camera_id, parent=None):
         super().__init__(parent)
@@ -101,18 +105,60 @@ class CameraTile(QWidget):
         self.camera = {}
         self.image = QImage()
         self.frame_received_at = 0.0
+        self.frame_targets = None
+        self.frame_selected_target_id = None
+        self.latency_samples = deque()
+        self.last_sampled_frame_at = 0.0
         self.image_rect = None
+        self.selected = False
+        self.follow_button = QPushButton("Auto-Follow starten", self)
+        self.follow_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.follow_button.setMinimumHeight(32)
+        self.follow_button.setStyleSheet(
+            "QPushButton { color: #f5f5f5; background: #4a4a4a; "
+            "border: 1px solid #777; border-radius: 5px; padding: 4px 8px; }"
+            "QPushButton:hover { background: #5a5a5a; }"
+            "QPushButton:disabled { color: #999; background: #353535; border-color: #555; }"
+        )
+        self.follow_button.clicked.connect(lambda: self.follow_requested.emit(self.camera_id))
         self.setMinimumSize(300, 210)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-    def set_camera(self, camera):
+    def set_camera(self, camera, follow_pending=False):
         self.camera = camera or {}
+        active = self.camera.get("follow_enabled", False)
+        self.follow_button.setText("Auto-Follow stoppen" if active else "Auto-Follow starten")
+        self.follow_button.setEnabled(
+            not follow_pending
+            and bool(active or (self.camera.get("connected") and self.camera.get("onvif_configured")))
+        )
+        self._layout_follow_button()
         self.update()
 
-    def set_frame(self, frame, received_at):
+    def set_selected(self, selected):
+        if self.selected != selected:
+            self.selected = selected
+            self.update()
+
+    def _layout_follow_button(self):
+        size = self.follow_button.sizeHint()
+        width = min(max(1, self.width() - 12), max(152, size.width()))
+        height = max(32, size.height())
+        self.follow_button.setGeometry(self.width() - width - 6, 6, width, height)
+
+    def resizeEvent(self, event):
+        self._layout_follow_button()
+        super().resizeEvent(event)
+
+    def set_frame(self, frame, received_at, targets=None, selected_target_id=None):
         if frame is None:
             self.image = QImage()
             self.frame_received_at = 0.0
+            self.frame_targets = None
+            self.frame_selected_target_id = None
+            self.latency_samples.clear()
+            self.last_sampled_frame_at = 0.0
             self.update()
             return
         if received_at == self.frame_received_at:
@@ -126,25 +172,46 @@ class CameraTile(QWidget):
             QImage.Format.Format_BGR888,
         ).copy()
         self.frame_received_at = received_at
+        self.frame_targets = targets
+        self.frame_selected_target_id = selected_target_id
         self.update()
+
+    def _latency_values(self, now):
+        while self.latency_samples and now - self.latency_samples[0][0] > 5:
+            self.latency_samples.popleft()
+        if not self.frame_received_at:
+            return None, None
+        age_ms = max(0, (now - self.frame_received_at) * 1000)
+        if self.frame_received_at != self.last_sampled_frame_at:
+            self.latency_samples.append((now, age_ms))
+            self.last_sampled_frame_at = self.frame_received_at
+        average = (
+            sum(sample[1] for sample in self.latency_samples) / len(self.latency_samples)
+            if self.latency_samples else None
+        )
+        return age_ms, average
 
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        header_height = 28
-        footer_height = 34
-        painter.fillRect(0, 0, self.width(), header_height, Qt.GlobalColor.darkGray)
+        header_height = max(44, self.follow_button.height() + 12)
+        footer_height = 2 * painter.fontMetrics().height() + 12
+        painter.fillRect(0, 0, self.width(), header_height, QColor("#303030"))
         painter.fillRect(
             0,
             self.height() - footer_height,
             self.width(),
             footer_height,
-            Qt.GlobalColor.darkGray,
+            QColor("#303030"),
         )
         name = self.camera.get("name", "Kamera")
         state = "Verbunden" if self.camera.get("connected") else "Getrennt"
         painter.setPen(Qt.GlobalColor.white)
-        painter.drawText(10, 19, f"{name} · {state}")
+        header = QRect(12, 0, max(0, self.follow_button.x() - 20), header_height)
+        title = painter.fontMetrics().elidedText(
+            f"{name} · {state}", Qt.TextElideMode.ElideRight, header.width()
+        )
+        painter.drawText(header, Qt.AlignmentFlag.AlignVCenter, title)
 
         content = self.rect().adjusted(0, header_height, 0, -footer_height)
         if not self.image.isNull():
@@ -167,17 +234,23 @@ class CameraTile(QWidget):
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, message)
 
         fps = self.camera.get("fps", 0)
-        age_ms = (
-            max(0, round((time.monotonic() - self.frame_received_at) * 1000))
-            if self.frame_received_at
-            else 0
-        )
-        info = (
-            f"{self.camera.get('width', 0)}×{self.camera.get('height', 0)}"
-            f" · {round(fps)} fps · App-intern ab Decoder {age_ms} ms"
-        )
+        age_ms, average_ms = self._latency_values(time.monotonic())
+        age_text = "–" if age_ms is None else str(round(age_ms))
+        average_text = "–" if average_ms is None else str(round(average_ms))
+        ptz_ms = self.camera.get("ptz_roundtrip_ms")
+        ptz_text = "–" if ptz_ms is None else str(round(ptz_ms))
         painter.setPen(Qt.GlobalColor.white)
-        painter.drawText(10, self.height() - 12, info)
+        footer = QRect(10, self.height() - footer_height, self.width() - 20, footer_height)
+        painter.drawText(
+            footer,
+            Qt.AlignmentFlag.AlignVCenter,
+            f"{self.camera.get('width', 0)}×{self.camera.get('height', 0)} · {round(fps)} fps"
+            f" · ONVIF: {ptz_text} ms\n"
+            f"App ab Decoder: {age_text} ms · Ø 5 s: {average_text} ms",
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#f28c28" if self.selected else "#555555"), 2))
+        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
 
     def _draw_overlays(self, painter):
         camera = self.camera
@@ -211,12 +284,17 @@ class CameraTile(QWidget):
         painter.setPen(QPen(QColor("#f28c28"), 2))
         painter.drawRect(tolerance_rect)
 
-        for target in camera.get("targets", []):
+        targets = self.frame_targets if self.frame_targets is not None else camera.get("targets", [])
+        selected_target_id = (
+            self.frame_selected_target_id
+            if self.frame_targets is not None else camera.get("selected_target_id")
+        )
+        for target in targets:
             x = self.image_rect.x() + round(target["x"] / width * self.image_rect.width())
             y = self.image_rect.y() + round(target["y"] / height * self.image_rect.height())
             w = round(target["w"] / width * self.image_rect.width())
             h = round(target["h"] / height * self.image_rect.height())
-            selected = target["id"] == camera.get("selected_target_id")
+            selected = target["id"] == selected_target_id
             line_style = Qt.PenStyle.DashLine if selected else Qt.PenStyle.SolidLine
             painter.setPen(QPen(QColor("#dc4b4b" if selected else "#52c98a"), 2, line_style))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -232,6 +310,9 @@ class CameraTile(QWidget):
                 painter.drawEllipse(QPointF(point_x, point_y), 3, 3)
 
     def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
         camera = self.camera
         if self.image_rect and self.image_rect.contains(event.position().toPoint()):
             point = event.position().toPoint()
@@ -239,7 +320,8 @@ class CameraTile(QWidget):
             height = max(1, camera.get("height", self.image.height()))
             source_x = (point.x() - self.image_rect.x()) * width / self.image_rect.width()
             source_y = (point.y() - self.image_rect.y()) * height / self.image_rect.height()
-            for target in camera.get("targets", []):
+            targets = self.frame_targets if self.frame_targets is not None else camera.get("targets", [])
+            for target in targets:
                 if (
                     target["x"] <= source_x <= target["x"] + target["w"]
                     and target["y"] <= source_y <= target["y"] + target["h"]
@@ -443,6 +525,13 @@ class NativeWindow(QMainWindow):
         self.pending_preset_token = ""
         self.vault_unlocked = False
         self._loading_camera = False
+        self._follow_pending = {}
+        self._director_running = False
+        self._director_pending = False
+        self._director_generation = 0
+        self._network_running = False
+        self._network_pending = False
+        self._network_generation = 0
 
         self.setWindowTitle("PTZ Autofollow")
         self.setWindowIcon(QIcon(str(app_icon_path())))
@@ -464,8 +553,14 @@ class NativeWindow(QMainWindow):
         outer = QVBoxLayout(self.vault_page)
         outer.addStretch()
         card = QGroupBox("PTZ Autofollow")
+        card.setMinimumWidth(400)
         card.setMaximumWidth(540)
         form = QVBoxLayout(card)
+        form.setContentsMargins(24, 28, 24, 24)
+        form.setSpacing(16)
+        self.vault_heading = QLabel("Tresor")
+        self.vault_heading.setStyleSheet("font-size: 18px; font-weight: 600")
+        form.addWidget(self.vault_heading)
         self.vault_intro = QLabel(
             "Der Tresor schützt Kamera-Zugangsdaten und Einstellungen auf diesem Gerät."
         )
@@ -478,6 +573,11 @@ class NativeWindow(QMainWindow):
         self.vault_confirm_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.vault_unlock_password = QLineEdit()
         self.vault_unlock_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vault_unlock_password.returnPressed.connect(self.unlock_vault)
+        for field in (
+            self.vault_create_password, self.vault_confirm_password, self.vault_unlock_password
+        ):
+            field.setMinimumHeight(34)
         self.vault_error = QLabel()
         self.vault_error.setWordWrap(True)
         self.vault_error.setStyleSheet("color: #b00020")
@@ -487,6 +587,7 @@ class NativeWindow(QMainWindow):
         create_form.addRow("Master-Passwort", self.vault_create_password)
         create_form.addRow("Wiederholen", self.vault_confirm_password)
         self.create_button = QPushButton("Tresor erstellen")
+        self.create_button.setMinimumHeight(38)
         self.create_button.clicked.connect(self.create_vault)
         create_form.addRow(self.create_button)
 
@@ -494,8 +595,10 @@ class NativeWindow(QMainWindow):
         unlock_form = QFormLayout(self.vault_unlock_group)
         unlock_form.addRow("Master-Passwort", self.vault_unlock_password)
         self.unlock_button = QPushButton("Entsperren")
+        self.unlock_button.setMinimumHeight(38)
         self.unlock_button.clicked.connect(self.unlock_vault)
         unlock_form.addRow(self.unlock_button)
+        unlock_form.addRow(QLabel("Mit der Eingabetaste entsperren"))
 
         form.addWidget(self.vault_create_group)
         form.addWidget(self.vault_unlock_group)
@@ -507,6 +610,8 @@ class NativeWindow(QMainWindow):
     def _build_dashboard(self):
         self.dashboard = QWidget()
         root = QVBoxLayout(self.dashboard)
+        root.setContentsMargins(16, 14, 16, 10)
+        root.setSpacing(10)
         header = QHBoxLayout()
         title = QLabel("PTZ Autofollow")
         title.setStyleSheet("font-size: 20px; font-weight: 600")
@@ -517,6 +622,10 @@ class NativeWindow(QMainWindow):
         self.tracker_status = QLabel("Tracker: wartet")
         for label in (self.rtsp_status, self.ptz_status, self.tracker_status):
             header.addWidget(label)
+        self.director_toggle_button = QPushButton("Auto-Director starten")
+        self.director_toggle_button.setEnabled(False)
+        self.director_toggle_button.clicked.connect(self.toggle_director)
+        header.addWidget(self.director_toggle_button)
         root.addLayout(header)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -524,6 +633,7 @@ class NativeWindow(QMainWindow):
         self.preview_scroll.setWidgetResizable(True)
         self.preview_content = QWidget()
         self.preview_grid = QGridLayout(self.preview_content)
+        self.preview_grid.setSpacing(8)
         self.preview_scroll.setWidget(self.preview_content)
         splitter.addWidget(self.preview_scroll)
 
@@ -533,6 +643,7 @@ class NativeWindow(QMainWindow):
         self._build_director_tab()
         self._build_models_tab()
         self._build_performance_tab()
+        self._build_network_api_tab()
         self._build_vault_management_tab()
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 1)
@@ -851,6 +962,44 @@ class NativeWindow(QMainWindow):
         layout.addLayout(model_actions)
         self.tabs.addTab(page, "Modelle")
 
+    def _build_network_api_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self.network_api_port = QSpinBox()
+        self.network_api_port.setRange(1, 65535)
+        self.network_api_port.setValue(8766)
+        self.network_api_status = QLabel("Netzwerk-API aus")
+        self.network_api_status.setWordWrap(True)
+        self.network_api_status.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+        self.network_api_status.setMinimumHeight(
+            self.network_api_status.fontMetrics().lineSpacing() * 3
+        )
+        self.network_api_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.network_api_key = QLineEdit()
+        self.network_api_key.setReadOnly(True)
+        self.network_api_key.setPlaceholderText("Wird beim Start erzeugt")
+        self.network_api_button = QPushButton("Netzwerk-API starten")
+        self.network_api_button.clicked.connect(self.toggle_network_api)
+        self.network_api_rotate = QPushButton("Neuen API-Schlüssel erzeugen")
+        self.network_api_rotate.setEnabled(False)
+        self.network_api_rotate.clicked.connect(self.rotate_network_api_key)
+        warning = QLabel(
+            "Nur für vertrauenswürdige lokale Netze: HTTP ist unverschlüsselt. "
+            "Nicht ins Internet freigeben. Der API-Schlüssel wird im Tresor gespeichert; "
+            "ein neuer Schlüssel macht den alten ungültig."
+        )
+        warning.setWordWrap(True)
+        form.addRow("Port", self.network_api_port)
+        form.addRow("Status", self.network_api_status)
+        form.addRow("API-Schlüssel", self.network_api_key)
+        form.addRow(self.network_api_button)
+        form.addRow(self.network_api_rotate)
+        form.addRow(warning)
+        self.tabs.addTab(page, "Netzwerk-API")
+
     def _build_performance_tab(self):
         page = QWidget()
         form = QFormLayout(page)
@@ -909,9 +1058,14 @@ class NativeWindow(QMainWindow):
             return
         self.vault_create_group.setVisible(not data.get("has_vault", False))
         self.vault_unlock_group.setVisible(data.get("has_vault", False))
+        self.vault_heading.setText(
+            "Tresor entsperren" if data.get("has_vault", False) else "Tresor erstellen"
+        )
         self.vault_error.setText("")
         if data.get("unlocked"):
             self.show_dashboard()
+        elif data.get("has_vault", False):
+            self.vault_unlock_password.setFocus()
 
     def create_vault(self):
         password = self.vault_create_password.text()
@@ -929,11 +1083,19 @@ class NativeWindow(QMainWindow):
         )
 
     def unlock_vault(self):
+        if not self.unlock_button.isEnabled():
+            return
+        self.unlock_button.setEnabled(False)
+
+        def finished(data, error):
+            self.unlock_button.setEnabled(True)
+            self._vault_action_finished(data, error, "Tresor entsperrt")
+
         self.api.request(
             "POST",
             "/api/vault/unlock",
             {"master_password": self.vault_unlock_password.text()},
-            lambda data, error: self._vault_action_finished(data, error, "Tresor entsperrt"),
+            finished,
         )
 
     def _vault_action_finished(self, _data, error, success):
@@ -966,6 +1128,20 @@ class NativeWindow(QMainWindow):
         self.frame_timer.stop()
         self.camera_profiles = []
         self.selected_camera_id = ""
+        self._follow_pending.clear()
+        self._director_running = False
+        self._director_pending = False
+        self._director_generation += 1
+        self.director_toggle_button.setEnabled(False)
+        self._network_running = False
+        self._network_pending = False
+        self._network_generation += 1
+        self.network_api_key.clear()
+        self.network_api_status.setText("Netzwerk-API aus")
+        self.network_api_button.setText("Netzwerk-API starten")
+        self.network_api_button.setEnabled(True)
+        self.network_api_rotate.setEnabled(False)
+        self.network_api_port.setEnabled(True)
         for tile in self.camera_tiles.values():
             tile.set_camera({})
             tile.set_frame(None, 0)
@@ -978,7 +1154,18 @@ class NativeWindow(QMainWindow):
         if not self.vault_unlocked:
             return
         self.api.request("GET", "/api/cameras", callback=self._cameras_received)
-        self.api.request("GET", "/api/director", callback=self._director_status_received)
+        director_generation = self._director_generation
+        network_generation = self._network_generation
+        self.api.request(
+            "GET", "/api/director",
+            callback=lambda data, error: self._director_status_received(data, error)
+            if director_generation == self._director_generation else None,
+        )
+        self.api.request(
+            "GET", "/api/network/status",
+            callback=lambda data, error: self._network_status_received(data, error)
+            if network_generation == self._network_generation else None,
+        )
 
     def _cameras_received(self, data, error):
         if error:
@@ -1030,14 +1217,11 @@ class NativeWindow(QMainWindow):
                 tile = CameraTile(camera["id"])
                 tile.activated.connect(self.select_camera)
                 tile.target_activated.connect(self._tile_target_selected)
+                tile.follow_requested.connect(self._toggle_camera_follow)
                 self.camera_tiles[camera["id"]] = tile
             self.preview_grid.addWidget(tile, index // 2, index % 2)
-            tile.set_camera(camera)
-            tile.setStyleSheet(
-                "border: 2px solid #d6a800"
-                if camera["id"] == self.selected_camera_id
-                else "border: 1px solid #555"
-            )
+            tile.set_camera(camera, camera["id"] in self._follow_pending)
+            tile.set_selected(camera["id"] == self.selected_camera_id)
 
     def refresh_frames(self):
         if not self.vault_unlocked:
@@ -1047,8 +1231,8 @@ class NativeWindow(QMainWindow):
         for camera_id, tile in self.camera_tiles.items():
             runtime = runtimes.get(camera_id)
             if runtime is not None:
-                frame, received_at = runtime.get_native_preview()
-                tile.set_frame(frame, received_at)
+                frame, received_at, targets, selected = runtime.get_native_preview()
+                tile.set_frame(frame, received_at, targets, selected)
 
     def _camera_selected(self, index):
         camera_id = self.camera_selector.itemData(index)
@@ -1056,7 +1240,11 @@ class NativeWindow(QMainWindow):
             self.select_camera(camera_id)
 
     def select_camera(self, camera_id):
+        if camera_id == self.selected_camera_id:
+            return
         self.selected_camera_id = camera_id
+        for tile_id, tile in self.camera_tiles.items():
+            tile.set_selected(tile_id == camera_id)
         self._refresh_camera_selector()
         self._load_selected_camera()
         self._update_selected_status()
@@ -1497,17 +1685,45 @@ class NativeWindow(QMainWindow):
         )
 
     def toggle_follow(self):
-        camera = self._selected_camera()
-        if not camera:
+        self._toggle_camera_follow(self.selected_camera_id)
+
+    def _toggle_camera_follow(self, camera_id):
+        camera = next(
+            (item for item in self.camera_profiles if item["id"] == camera_id), None
+        )
+        if not camera or camera_id in self._follow_pending:
             return
+        if not camera.get("follow_enabled") and not (
+            camera.get("connected") and camera.get("onvif_configured")
+        ):
+            return
+        ticket = object()
+        self._follow_pending[camera_id] = ticket
+        self._refresh_camera_tiles()
+        self._update_selected_status()
+
+        def finished(data, error):
+            if self._follow_pending.get(camera_id) is not ticket:
+                return
+            del self._follow_pending[camera_id]
+            if not error and not isinstance(data.get("enabled"), bool):
+                error = "Ungültige Auto-Follow-Antwort"
+            if not error:
+                current = next(
+                    (item for item in self.camera_profiles if item["id"] == camera_id), None
+                )
+                if current is not None:
+                    current["follow_enabled"] = data["enabled"]
+            self.statusBar().showMessage(error or "Auto-Follow aktualisiert", 6000)
+            self._refresh_camera_tiles()
+            self._update_selected_status()
+            self.refresh_status()
+
         self.api.request(
             "POST",
-            f"/api/cameras/{camera['id']}/follow",
+            f"/api/cameras/{camera_id}/follow",
             {"enabled": not camera.get("follow_enabled", False)},
-            lambda _data, error: self.statusBar().showMessage(
-                error or "Auto-Follow aktualisiert",
-                6000,
-            ),
+            finished,
         )
 
     def send_ptz(self, command):
@@ -1629,11 +1845,117 @@ class NativeWindow(QMainWindow):
     def _director_status_received(self, data, error):
         if error:
             self.director_status.setText(error)
+            self.director_toggle_button.setEnabled(False)
             return
+        if not self._director_pending:
+            self._director_running = bool(data.get("enabled"))
+            self.director_toggle_button.setText(
+                "Auto-Director stoppen" if self._director_running else "Auto-Director starten"
+            )
+            self.director_toggle_button.setEnabled(True)
         self.director_status.setText(
             f"{'Aktiv' if data.get('enabled') else 'Aus'} · "
             f"{data.get('error') or data.get('active_input_title') or 'Warte auf vMix'}"
         )
+
+    def toggle_director(self):
+        if self._director_pending:
+            return
+        self._director_generation += 1
+        self._director_pending = True
+        self.director_toggle_button.setEnabled(False)
+
+        def finished(data, error):
+            self._director_pending = False
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                self.director_toggle_button.setEnabled(True)
+                return
+            self.director_enabled.setChecked(bool(data.get("enabled")))
+            self._director_status_received(data, "")
+
+        self.api.request(
+            "POST", "/api/director/enabled",
+            {"enabled": not self._director_running}, finished,
+        )
+
+    def _network_status_received(self, data, error):
+        if self._network_pending:
+            return
+        if error:
+            self.network_api_status.setText(error)
+            self.network_api_button.setEnabled(False)
+            return
+        self._network_running = bool(data.get("running"))
+        addresses = []
+        if self._network_running:
+            for address in QNetworkInterface.allAddresses():
+                try:
+                    ip = ipaddress.ip_address(address.toString())
+                except ValueError:
+                    continue
+                if not ip.is_loopback and any(ip in network for network in ALLOWED_NETWORKS):
+                    addresses.append(f"http://{ip}:{data['port']}")
+            locations = ", ".join(sorted(set(addresses)))
+            status = f"Läuft: {locations}" if locations else f"Läuft auf Port {data['port']} (keine LAN-IP gefunden)"
+        else:
+            status = data.get("error") or "Netzwerk-API aus"
+        self.network_api_status.setText(status)
+        if not self._network_running:
+            self.network_api_key.clear()
+        self.network_api_port.setEnabled(not self._network_running)
+        self.network_api_rotate.setEnabled(self._network_running)
+        self.network_api_button.setText(
+            "Netzwerk-API stoppen" if self._network_running else "Netzwerk-API starten"
+        )
+        self.network_api_button.setEnabled(True)
+
+    def toggle_network_api(self):
+        if self._network_pending:
+            return
+        self._network_generation += 1
+        starting = not self._network_running
+        self._network_pending = True
+        self.network_api_button.setEnabled(False)
+        self.network_api_rotate.setEnabled(False)
+
+        def finished(data, error):
+            self._network_pending = False
+            if error:
+                self.network_api_button.setEnabled(True)
+                self.network_api_rotate.setEnabled(self._network_running)
+                self.network_api_status.setText(error)
+                return
+            self._network_status_received(data, "")
+            if starting:
+                self.network_api_key.setText(data.get("key", ""))
+
+        self.api.request(
+            "POST",
+            "/api/network/start" if starting else "/api/network/stop",
+            {"port": self.network_api_port.value()} if starting else {},
+            finished,
+        )
+
+    def rotate_network_api_key(self):
+        if self._network_pending or not self._network_running:
+            return
+        self._network_generation += 1
+        self._network_pending = True
+        self.network_api_button.setEnabled(False)
+        self.network_api_rotate.setEnabled(False)
+
+        def finished(data, error):
+            self._network_pending = False
+            self.network_api_button.setEnabled(True)
+            self.network_api_rotate.setEnabled(True)
+            if error:
+                self.network_api_status.setText(error)
+                return
+            self.network_api_key.setText(data["key"])
+            self.statusBar().showMessage("Neuer API-Schlüssel erzeugt", 5000)
+
+        self.api.request("POST", "/api/network/rotate-key", {}, finished)
 
     def load_vmix_inputs(self):
         def loaded(data, error):
@@ -1947,7 +2269,9 @@ class NativeWindow(QMainWindow):
             else f"Stream: {camera.get('error') or 'Getrennt'}"
         )
         self.ptz_status.setText(
-            "PTZ: verbunden"
+            f"PTZ: verbunden · {round(camera['ptz_roundtrip_ms'])} ms"
+            if camera.get("ptz_connected") and camera.get("ptz_roundtrip_ms") is not None
+            else "PTZ: verbunden"
             if camera.get("ptz_connected")
             else f"PTZ: {camera.get('ptz_error') or 'getrennt'}"
         )
@@ -1968,7 +2292,11 @@ class NativeWindow(QMainWindow):
             else "Auto-Follow starten"
         )
         self.follow_button.setEnabled(
-            bool(camera.get("connected") and camera.get("onvif_configured"))
+            camera["id"] not in self._follow_pending
+            and bool(
+                camera.get("follow_enabled")
+                or (camera.get("connected") and camera.get("onvif_configured"))
+            )
         )
 
     def closeEvent(self, event):

@@ -49,16 +49,12 @@ class FollowLogicTests(unittest.TestCase):
             app.camera_follow_velocity(centered, 640, 480, 0.82, 0.15, 150)[:2],
             (0, 0),
         )
-        self.assertEqual(
-            app.camera_follow_velocity(outside_left, 640, 480, 0.82, 0.15, 150)[:2],
-            (-0.15, 0),
-        )
-        self.assertEqual(
-            app.camera_follow_velocity(outside_right, 640, 480, 0.82, 0.15, 150)[:2],
-            (0.15, 0),
-        )
+        left, tilt, _ = app.camera_follow_velocity(outside_left, 640, 480, 0.82, 0.15, 150)
+        right, _, _ = app.camera_follow_velocity(outside_right, 640, 480, 0.82, 0.15, 150)
+        self.assertTrue(-0.15 <= left < 0 < right <= 0.15)
+        self.assertEqual(tilt, 0)
 
-    def test_follow_sends_configured_speed_to_onvif(self):
+    def test_follow_sends_calculated_speed_to_onvif(self):
         runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
         ptz = Mock()
         ptz.create_type.return_value = SimpleNamespace()
@@ -71,16 +67,145 @@ class FollowLogicTests(unittest.TestCase):
                 with patch.object(runtime, "ptz_context", return_value=(None, ptz, "profile")):
                     runtime.perform_ptz(pan=pan, tilt=tilt, zoom=zoom)
                 request = ptz.ContinuousMove.call_args.args[0]
-                self.assertEqual(request.Velocity["PanTilt"], {"x": -speed, "y": speed})
+                self.assertEqual(request.Velocity["PanTilt"], {"x": pan, "y": tilt})
+                self.assertTrue(-speed <= pan < 0 < tilt <= speed)
                 self.assertEqual(request.Velocity["Zoom"]["x"], -0.04)
+
+    def test_tracking_slows_near_tolerance_and_respects_maximum(self):
+        speeds = []
+        for center_x in (396, 450, 640):
+            target = {"x": center_x - 20, "y": 200, "w": 40, "h": 80}
+            speeds.append(app.camera_follow_velocity(target, 640, 480, 0.82, 0.8, 150)[0])
+        self.assertTrue(0 < speeds[0] < speeds[1] < speeds[2])
+        self.assertEqual(speeds[2], 0.8)
+        self.assertEqual(
+            app.camera_follow_velocity(
+                {"x": 355, "y": 200, "w": 40, "h": 80}, 640, 480, 0.82, 0.8, 150
+            )[0],
+            0,
+        )
+
+    def test_zoom_uses_current_detection_even_when_displayed_box_is_smoothed(self):
+        target = {
+            "x": 270, "y": 100, "w": 100, "h": 250,
+            "raw_box": {"x": 270, "y": 0, "w": 100, "h": 250},
+        }
+        self.assertLess(app.camera_follow_velocity(target, 640, 480, 0.8, 0.2)[2], 0)
+        target["y"] = 0
+        target["raw_box"] = {"x": 0, "y": 100, "w": 100, "h": 250}
+        self.assertEqual(app.camera_follow_velocity(target, 640, 480, 0.8, 0.2)[2], 0)
+
+    def test_pan_tilt_pulse_requires_fresh_frame_after_stop_and_pause(self):
+        pulse = app.PanTiltPulse()
+        self.assertEqual(pulse.apply(0.5, 0, 1.0, 10.0, 9.9), (0.5, 0))
+        self.assertFalse(pulse.expire(10.29))
+        self.assertTrue(pulse.expire(10.31))
+        self.assertEqual(pulse.apply(-0.5, 0, 1.0, 10.31, 10.3), (0, 0))
+        pulse.stopped(10.32)
+        self.assertEqual(pulse.apply(-0.5, 0, 1.0, 10.5, 10.4), (0, 0))
+        self.assertEqual(pulse.apply(-0.5, 0, 1.0, 10.5, 10.5), (-0.5, 0))
+        self.assertEqual(pulse.apply(0.5, 0, 1.0, 10.51, 10.51), (0, 0))
+        self.assertTrue(pulse.stop_pending)
+
+    def test_follow_stops_at_deadline_and_waits_for_a_fresh_post_pause_frame(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera", follow_speed=0.5
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 200, "w": 80, "h": 80}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        clock = [10.0]
+        detections = iter([(10.1, 2, 10.1), (10.5, 3, 10.2), (10.8, 4, 10.8)])
+        next_detection = [next(detections, None)]
+        commands = []
+
+        class FakeStopEvent:
+            def is_set(self):
+                return clock[0] >= 11.5
+
+            def wait(self, seconds):
+                clock[0] += seconds
+                if next_detection[0] and clock[0] >= next_detection[0][0]:
+                    _, sequence, frame_at = next_detection[0]
+                    runtime.update_state(
+                        detection_last_at=sequence, detection_frame_received_at=frame_at
+                    )
+                    next_detection[0] = next(detections, None)
+
+        def send(**kwargs):
+            commands.append((clock[0], kwargs))
+            return True
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=send
+        ):
+            runtime.auto_follow_loop()
+
+        movements = [(at, command) for at, command in commands if command.get("pan")]
+        stops = [at for at, command in commands if command.get("stop")]
+        self.assertEqual(len(movements), 2)
+        self.assertEqual(len(stops), 2)
+        self.assertLess(stops[0], 10.5)
+        self.assertGreaterEqual(movements[1][0], 10.8)
+        self.assertGreater(stops[1], movements[1][0])
+
+    def test_pan_tilt_pulse_stops_without_interrupting_longer_zoom(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            follow_speed=0.5, zoom_speed=0.07, zoom_pulse_ms=800,
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        clock = [10.0]
+        commands = []
+
+        class FakeStopEvent:
+            def is_set(self):
+                return clock[0] >= 11
+
+            def wait(self, seconds):
+                clock[0] += seconds
+
+        def send(**kwargs):
+            commands.append(kwargs)
+            return True
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=send
+        ):
+            runtime.auto_follow_loop()
+
+        self.assertLess(commands[0]["pan"], 0)
+        self.assertEqual(commands[0]["zoom"], -0.07)
+        self.assertIn({"pan": 0, "tilt": 0, "zoom": -0.07}, commands)
+        self.assertEqual(commands[-1], {"stop": True})
+
+    def test_nearby_target_uses_shorter_pulse_even_at_minimum_speed(self):
+        for distance in (0.01, 1.0):
+            pulse = app.PanTiltPulse()
+            pulse.apply(0.01, 0, distance, 10, 9.9)
+            if distance < 1:
+                short = pulse.deadline
+            else:
+                self.assertGreater(pulse.deadline, short)
 
     def test_camera_follow_uses_vertical_tolerance_and_configured_size(self):
         above_center = {"x": 280, "y": 70, "w": 80, "h": 160}
 
-        self.assertEqual(
-            app.camera_follow_velocity(above_center, 640, 480, 0.82, 0.15, 150)[:2],
-            (0, 0.15),
-        )
+        pan, tilt, _ = app.camera_follow_velocity(above_center, 640, 480, 0.82, 0.15, 150)
+        self.assertEqual(pan, 0)
+        self.assertTrue(0 < tilt <= 0.15)
         self.assertEqual(
             app.camera_follow_velocity(above_center, 640, 480, 0.82, 0.15, 200)[:2],
             (0, 0),
@@ -112,7 +237,7 @@ class FollowLogicTests(unittest.TestCase):
 
     def test_zoom_only_out_for_vertical_frame_crossings(self):
         examples = (
-            ({"x": 0, "y": 48, "w": 400, "h": 384}, (-0.15, 0)),
+            ({"x": 0, "y": 48, "w": 400, "h": 384}, (-1, 0)),
             ({"x": 120, "y": 48, "w": 400, "h": 384}, (0, 0)),
             ({"x": 280, "y": 120, "w": 80, "h": 160}, (0, 0)),
             ({"x": 280, "y": 47, "w": 80, "h": 160}, (0, -0.15)),
@@ -124,7 +249,8 @@ class FollowLogicTests(unittest.TestCase):
                     target, 640, 480, 0.8, 0.15,
                     zoom_tolerance_percent=0,
                 )
-                self.assertEqual((velocity[0], velocity[2]), (pan, zoom))
+                self.assertEqual((velocity[0] > 0) - (velocity[0] < 0), pan)
+                self.assertEqual(velocity[2], zoom)
 
     def test_zoom_tolerance_applies_to_vertical_crossing(self):
         for y, expected in ((31, 0), (30, 0), (29, -0.04)):
@@ -310,7 +436,9 @@ class FollowLogicTests(unittest.TestCase):
         samples = [outside, outside, outside, fitting, outside, outside, outside,
                    None, outside, outside, outside]
         clock = [10.0]
-        runtime.update_state(targets=[samples[0]], detection_last_at=1)
+        runtime.update_state(
+            targets=[samples[0]], detection_last_at=1, detection_frame_received_at=clock[0]
+        )
 
         class FakeStopEvent:
             index = 0
@@ -327,6 +455,7 @@ class FollowLogicTests(unittest.TestCase):
                             [samples[self.index]] if samples[self.index] else []
                         ),
                         detection_last_at=self.index + 1,
+                        detection_frame_received_at=clock[0],
                     )
 
         runtime.stop_event = FakeStopEvent()
@@ -338,18 +467,10 @@ class FollowLogicTests(unittest.TestCase):
         commands = [call.kwargs for call in move.call_args_list]
         self.assertIn({"stop": True}, commands)
         transitions = [
-            pair for pair, _ in groupby(
-                (command["pan"], command["zoom"])
-                for command in commands if "pan" in command
-            )
+            zoom for zoom, _ in groupby(command.get("zoom", 0) for command in commands)
         ]
-        self.assertEqual(
-            transitions,
-            [
-                (-0.15, 0), (-0.15, -0.07), (-0.15, 0), (-0.15, -0.07),
-                (-0.15, 0), (-0.15, -0.07),
-            ],
-        )
+        self.assertEqual(transitions, [0, -0.07, 0, -0.07, 0, -0.07])
+        self.assertTrue(any(command.get("pan", 0) < 0 for command in commands))
 
     def test_zoom_pulse_waits_for_new_detection_after_pause(self):
         pulse = app.ZoomPulse()
@@ -372,7 +493,7 @@ class FollowLogicTests(unittest.TestCase):
         runtime.update_state(
             follow_enabled=True, connected=True, width=640, height=480,
             targets=[{"id": 1, "x": 0, "y": 0, "w": 100, "h": 480}],
-            detection_last_at=1,
+            detection_last_at=1, detection_frame_received_at=10,
         )
         clock = [10.0]
 
@@ -390,10 +511,11 @@ class FollowLogicTests(unittest.TestCase):
             runtime.auto_follow_loop()
 
         commands = [call.kwargs for call in move.call_args_list]
-        self.assertEqual(
-            [(command["pan"], command["zoom"]) for command in commands],
-            [(-0.15, -0.07), (-0.15, 0)],
-        )
+        self.assertLess(commands[0]["pan"], 0)
+        self.assertEqual(commands[0]["zoom"], -0.07)
+        self.assertLess(commands[1]["pan"], 0)
+        self.assertEqual(commands[1]["zoom"], 0)
+        self.assertEqual(commands[2], {"stop": True})
 
     def test_follow_loop_waits_for_detection_after_pulse_pause(self):
         profile = app.CameraProfile(
