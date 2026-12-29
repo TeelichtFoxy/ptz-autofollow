@@ -71,6 +71,57 @@ class FollowLogicTests(unittest.TestCase):
                 self.assertTrue(-speed <= pan < 0 < tilt <= speed)
                 self.assertEqual(request.Velocity["Zoom"]["x"], -0.04)
 
+    def test_zoom_speed_is_sent_as_normalized_onvif_velocity(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        ptz = Mock()
+        ptz.create_type.return_value = SimpleNamespace()
+        target = {"x": 0, "y": 0, "w": 80, "h": 480}
+        with patch.object(runtime, "ptz_context", return_value=(None, ptz, "profile")):
+            for speed in (0, 0.01, 0.35, 0.36, 1.0):
+                with self.subTest(speed=speed):
+                    pan, tilt, zoom = app.camera_follow_velocity(
+                        target, 640, 480, 0.8, 0.15, zoom_speed=speed
+                    )
+                    runtime.perform_ptz(pan=pan, tilt=tilt, zoom=zoom)
+                    self.assertEqual(ptz.ContinuousMove.call_args.args[0].Velocity["Zoom"]["x"], -speed)
+
+    def test_setting_zoom_speed_to_zero_stops_an_active_zoom(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            zoom_speed=0.3, zoom_pulse_ms=800,
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 280, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        clock = [10.0]
+        commands = []
+
+        class FakeStopEvent:
+            changed = False
+
+            def is_set(self):
+                return clock[0] >= 10.5
+
+            def wait(self, seconds):
+                clock[0] += seconds
+                if not self.changed and clock[0] >= 10.1:
+                    self.changed = True
+                    runtime.update_profile(profile.model_copy(update={"zoom_speed": 0.0}))
+                    runtime.update_state(detection_last_at=2, detection_frame_received_at=clock[0])
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=lambda **command: commands.append(command) or True
+        ):
+            runtime.auto_follow_loop()
+        self.assertEqual(commands[0]["zoom"], -0.3)
+        self.assertEqual(commands[1], {"stop": True})
+        self.assertEqual(len(commands), 2)
+
     def test_tracking_slows_near_tolerance_and_respects_maximum(self):
         speeds = []
         for center_x in (396, 450, 640):

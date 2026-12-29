@@ -833,11 +833,11 @@ class NativeWindow(QMainWindow):
             "Die Abweichung muss so lange in derselben Richtung bestehen, "
             "bevor der Zoom startet."
         )
-        self.zoom_speed = QDoubleSpinBox()
-        self.zoom_speed.setRange(0.01, 0.35)
-        self.zoom_speed.setSingleStep(0.01)
-        self.zoom_speed.setValue(0.15)
-        self.zoom_speed.setSuffix(" ×")
+        self.zoom_speed = QSpinBox()
+        self.zoom_speed.setRange(0, 100)
+        self.zoom_speed.setValue(15)
+        self.zoom_speed.setSuffix(" %")
+        self.zoom_speed.setToolTip("Bei 0 % ist der automatische Zoom ausgeschaltet.")
         self.zoom_pulse = QSpinBox()
         self.zoom_pulse.setRange(50, 2000)
         self.zoom_pulse.setSingleStep(50)
@@ -1585,7 +1585,7 @@ class NativeWindow(QMainWindow):
             "follow_speed": self.follow_speed.value() / 100,
             "zoom_tolerance_percent": self.zoom_tolerance.value(),
             "zoom_delay_seconds": self.zoom_delay.value(),
-            "zoom_speed": self.zoom_speed.value(),
+            "zoom_speed": self.zoom_speed.value() / 100,
             "zoom_pulse_ms": self.zoom_pulse.value(),
             "zoom_pause_ms": self.zoom_pause.value(),
             "lost_target_action": self.lost_action.currentData(),
@@ -1608,8 +1608,10 @@ class NativeWindow(QMainWindow):
         self.zoom_delay.setValue(camera.get("zoom_delay_seconds", 0))
         zoom_speed = camera.get("zoom_speed")
         self.zoom_speed.setValue(
-            zoom_speed if zoom_speed is not None
-            else min(camera.get("follow_speed", 0.15), 0.15)
+            round(100 * (
+                zoom_speed if zoom_speed is not None
+                else min(camera.get("follow_speed", 0.15), 0.15)
+            ))
         )
         self.zoom_pulse.setValue(camera.get("zoom_pulse_ms", 200))
         self.zoom_pause.setValue(camera.get("zoom_pause_ms", 500))

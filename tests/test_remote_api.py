@@ -102,6 +102,29 @@ class RemoteApiTests(unittest.TestCase):
             )
             self.assertEqual(profiles[0].follow_speed, 0.6)
 
+    def test_zoom_speed_range_via_network_api(self):
+        profiles = [app.CameraProfile(id="cam", name="Kamera", zoom_speed=0.15)]
+
+        def mutate(transform):
+            profiles[:] = transform(profiles)
+
+        with patch.object(app, "mutate_camera_profiles", side_effect=mutate):
+            for speed in (0, 0.36, 1):
+                with self.subTest(speed=speed):
+                    status, _ = self.request(
+                        "/v1/cameras/cam/settings", self.started["key"],
+                        "PATCH", {"zoom_speed": speed},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(profiles[0].zoom_speed, speed)
+            for speed in (-0.01, 1.01):
+                with self.subTest(speed=speed):
+                    status, _ = self.request(
+                        "/v1/cameras/cam/settings", self.started["key"],
+                        "PATCH", {"zoom_speed": speed},
+                    )
+                    self.assertEqual(status, 422)
+
     def test_camera_status_and_failures_do_not_expose_exception_details(self):
         profile = app.CameraProfile(id="cam", name="Kamera", onvif_host="camera")
         runtime = app.CameraRuntime(profile)

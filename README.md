@@ -220,6 +220,7 @@ werden `name`, `tracking_mode`, `detection_interval_ms`, `person_model_id`,
 `center_tolerance_px`, `follow_speed`, `zoom_tolerance_percent`,
 `zoom_delay_seconds`, `zoom_speed`, `zoom_pulse_ms`, `zoom_pause_ms`,
 `lost_target_action`, `lost_target_delay_seconds` und `preset_token`.
+`zoom_speed` wird über die API als Wert von 0,00 bis 1,00 angegeben.
 `PUT /v1/director` erwartet die vollständigen Director-Einstellungen
 `enabled`, `vmix_host`, `vmix_port` und `switch_dwell_ms`; zum bloßen
 Starten/Stoppen den gesonderten `/enabled`-Endpunkt verwenden. Die
@@ -315,7 +316,10 @@ Abstand zur Toleranz wird langsamer und in kürzeren Impulsen nachgeführt.
 Die angestrebte Impulsdauer beträgt abhängig vom Abstand 80–300 ms; danach
 wartet die App mindestens 100 ms und auf ein neu empfangenes Bild mit Erkennung.
 Die tatsächlichen Zeiten und Bewegungen hängen von Kamera, Netzwerk und
-Streamverzögerung ab. Die Zoomgeschwindigkeit wird separat eingestellt.
+Streamverzögerung ab. Die automatische Zoomgeschwindigkeit wird separat von
+0–100 % eingestellt und als ONVIF-Betrag von 0,00–1,00 übertragen. Bei 0 %
+ist das automatische Zoomen ausgeschaltet; die manuellen Zoomtasten bleiben
+unverändert. Gespeicherte Zoomgeschwindigkeiten bleiben erhalten.
 
 Wird das ausgewählte Ziel bei aktivem Auto-Follow nicht mehr erkannt, wählt
 die App automatisch das erkannte Ziel, dessen Mittelpunkt der Bildmitte am
@@ -331,7 +335,8 @@ wird höchstens 200 ms gezoomt und danach 500 ms pausiert. Nach der Pause
 entscheidet eine neue Erkennung, ob ein weiterer Impuls nötig ist.
 Die Zoom-Toleranz ist der zulässige Überstand pro oberer oder unterer Kante,
 gemessen in Prozent der roten Rahmenhöhe. Erreicht die erkannte Box den oberen
-oder unteren Bildrand, wird trotz Toleranz herausgezoomt. Die Verzögerung
+oder unteren Bildrand, wird bei aktivem automatischem Zoom trotz Toleranz
+herausgezoomt. Die Verzögerung
 beginnt neu, wenn der Überstand verschwindet. Schwenken und Neigen bleiben
 unabhängig davon. Die tatsächlichen Zeiten hängen auch von Netzwerk und Kamera ab.
 

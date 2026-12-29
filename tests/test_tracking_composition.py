@@ -308,7 +308,7 @@ class TrackingCompositionTests(unittest.TestCase):
         window = NativeWindow("http://127.0.0.1:8765", None)
         try:
             window._load_follow_form({"follow_speed": 0.08, "zoom_speed": None})
-            self.assertEqual(window.zoom_speed.value(), 0.08)
+            self.assertEqual(window.zoom_speed.value(), 8)
             window._load_follow_form({
                 "zoom_tolerance_percent": 25,
                 "zoom_delay_seconds": 1.5,
@@ -339,6 +339,20 @@ class TrackingCompositionTests(unittest.TestCase):
                     with patch.object(window.api, "request") as request:
                         window.save_follow_settings()
                     self.assertEqual(request.call_args.args[2]["speed"], percent / 100)
+        finally:
+            window.close()
+
+    def test_zoom_speed_percent_loads_and_saves_normalized_values(self):
+        window = NativeWindow("http://127.0.0.1:8765", None)
+        try:
+            window.selected_camera_id = "camera"
+            for percent in (0, 1, 15, 35, 36, 100):
+                with self.subTest(percent=percent):
+                    window._load_follow_form({"zoom_speed": percent / 100})
+                    self.assertEqual(window.zoom_speed.value(), percent)
+                    with patch.object(window.api, "request") as request:
+                        window.save_follow_settings()
+                    self.assertEqual(request.call_args.args[2]["zoom_speed"], percent / 100)
         finally:
             window.close()
 

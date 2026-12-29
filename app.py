@@ -206,7 +206,7 @@ class CameraFollowSettings(BaseModel):
     center_tolerance_px: int | None = Field(default=None, ge=10, le=200)
     zoom_tolerance_percent: int | None = Field(default=None, ge=0, le=50)
     zoom_delay_seconds: float | None = Field(default=None, ge=0, le=10)
-    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
     zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
 
@@ -230,7 +230,7 @@ class CameraProfile(BaseModel):
     follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     zoom_tolerance_percent: int = Field(default=10, ge=0, le=50)
     zoom_delay_seconds: float = Field(default=0, ge=0, le=10)
-    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int = Field(default=200, ge=50, le=2000)
     zoom_pause_ms: int = Field(default=500, ge=0, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"
@@ -256,7 +256,7 @@ class CameraProfileInput(BaseModel):
     follow_speed: float = Field(default=0.15, ge=0.01, le=1.0)
     zoom_tolerance_percent: int | None = Field(default=None, ge=0, le=50)
     zoom_delay_seconds: float | None = Field(default=None, ge=0, le=10)
-    zoom_speed: float | None = Field(default=None, ge=0.01, le=0.35)
+    zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
     zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"

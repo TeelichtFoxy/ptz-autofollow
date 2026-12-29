@@ -223,12 +223,26 @@ class CameraProfileTests(unittest.TestCase):
         for field, value in (
             ("zoom_tolerance_percent", 51),
             ("zoom_delay_seconds", -0.1),
-            ("zoom_speed", 0.36),
+            ("zoom_speed", 1.01),
             ("zoom_pulse_ms", 49),
             ("zoom_pause_ms", 5001),
         ):
             with self.subTest(field=field), self.assertRaises(ValidationError):
                 app.CameraFollowSettings(**{field: value})
+
+    def test_zoom_speed_accepts_zero_to_one_across_camera_models(self):
+        models = (
+            (app.CameraFollowSettings, {}),
+            (app.CameraProfile, {"id": "camera", "name": "Kamera"}),
+            (app.CameraProfileInput, {"name": "Kamera"}),
+        )
+        for model, defaults in models:
+            for speed in (0, 0.01, 0.15, 0.35, 0.36, 1):
+                with self.subTest(model=model.__name__, speed=speed):
+                    self.assertEqual(model(**defaults, zoom_speed=speed).zoom_speed, speed)
+            for speed in (-0.01, 1.01):
+                with self.subTest(model=model.__name__, speed=speed), self.assertRaises(ValidationError):
+                    model(**defaults, zoom_speed=speed)
 
     def test_camera_runtime_state_is_independent_and_does_not_expose_secrets(self):
         first = app.CameraRuntime(
@@ -473,6 +487,26 @@ class CameraProfileTests(unittest.TestCase):
                             (25, 1.5, 0.04),
                         )
                         self.assertEqual((listed["zoom_pulse_ms"], listed["zoom_pause_ms"]), (300, 700))
+                        for zoom_speed in (0.0, 1.0):
+                            await app.configure_camera_follow(
+                                camera_id,
+                                app.CameraFollowSettings(speed=1.0, zoom_speed=zoom_speed),
+                            )
+                            saved, _, _ = app.decrypt_vault("test-password")
+                            self.assertEqual(
+                                app.VaultSettings.model_validate(saved).cameras[0].zoom_speed,
+                                zoom_speed,
+                            )
+                            await app.update_camera(
+                                camera_id,
+                                app.CameraProfileInput(
+                                    name="Kanzel links",
+                                    onvif_host="camera.local",
+                                    vmix_fullscreen_input="input-full",
+                                    vmix_presentation_input="input-presentation",
+                                ),
+                            )
+                            self.assertEqual(app.get_camera_profile(camera_id).zoom_speed, zoom_speed)
                         await app.update_camera(
                             camera_id,
                             app.CameraProfileInput(
