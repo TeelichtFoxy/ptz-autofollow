@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtNetwork import QHostAddress
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyleFactory
+from PySide6.QtWidgets import QApplication, QMessageBox, QStyleFactory
 
 from native_ui import CameraTile, NativeWindow, TrackingCompositionPreview, network_stream_url
 
@@ -86,6 +86,40 @@ class NativeInteractionTests(unittest.TestCase):
         with patch.object(self.window.api, "request") as request:
             QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=tile.image_rect.center())
         self.assertEqual(request.call_args.args[2], {"target_id": 9})
+
+    def test_calibration_shows_results_and_requires_confirmation_to_apply(self):
+        self._show_cameras()
+        self.window.camera_profiles[0]["calibration"] = {
+            "phase": "ready", "message": "Messung abgeschlossen",
+            "results": {
+                "pan_latency_ms": 180, "zoom_latency_ms": 220,
+                "person_speed_percent_per_second": 3.2, "follow_speed": 0.18,
+                "pan_pulse_ms": 220, "pan_pause_ms": 300, "zoom_speed": 0.15,
+                "zoom_pulse_ms": 200, "zoom_pause_ms": 400,
+                "warnings": ["Latenz schwankt"],
+            },
+        }
+        self.window._update_selected_status()
+        self.assertIn("180 ms", self.window.calibration_status.text())
+        self.assertIn("Latenz schwankt", self.window.calibration_status.text())
+        self.assertTrue(self.window.calibration_apply.isEnabled())
+        self.assertFalse(self.window.calibration_observe.isEnabled())
+        self.assertFalse(self.window.follow_button.isEnabled())
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No),
+            patch.object(self.window.api, "request") as request,
+        ):
+            self.window.apply_calibration()
+            request.assert_not_called()
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(self.window.api, "request") as request,
+        ):
+            self.window.apply_calibration()
+            self.assertEqual(
+                request.call_args.args[:3],
+                ("POST", "/api/cameras/first/calibration/apply", {}),
+            )
 
     def test_director_button_toggles_without_saving_unsaved_form_values(self):
         self._show_cameras()

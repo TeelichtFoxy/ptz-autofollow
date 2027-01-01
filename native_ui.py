@@ -43,6 +43,8 @@ from PySide6.QtWidgets import (
 from stream_capture import MAX_SDP_BYTES
 from remote_api import ALLOWED_NETWORKS
 
+CALIBRATION_ACTIVE_PHASES = frozenset({"measuring", "awaiting_person", "observing", "ready", "applying"})
+
 
 def network_stream_url(protocol, address, port):
     address = address.strip()
@@ -131,6 +133,7 @@ class CameraTile(QWidget):
         self.follow_button.setText("Auto-Follow stoppen" if active else "Auto-Follow starten")
         self.follow_button.setEnabled(
             not follow_pending
+            and (active or self.camera.get("calibration", {}).get("phase") not in CALIBRATION_ACTIVE_PHASES)
             and bool(active or (self.camera.get("connected") and self.camera.get("onvif_configured")))
         )
         self._layout_follow_button()
@@ -526,6 +529,7 @@ class NativeWindow(QMainWindow):
         self.vault_unlocked = False
         self._loading_camera = False
         self._follow_pending = {}
+        self._calibration_pending = set()
         self._director_running = False
         self._director_pending = False
         self._director_generation = 0
@@ -806,6 +810,14 @@ class NativeWindow(QMainWindow):
         self.follow_speed = QSpinBox()
         self.follow_speed.setRange(1, 100)
         self.follow_speed.setSuffix(" %")
+        self.pan_pulse = QSpinBox()
+        self.pan_pulse.setRange(80, 1000)
+        self.pan_pulse.setSingleStep(10)
+        self.pan_pulse.setSuffix(" ms")
+        self.pan_pause = QSpinBox()
+        self.pan_pause.setRange(100, 5000)
+        self.pan_pause.setSingleStep(50)
+        self.pan_pause.setSuffix(" ms")
         self.lost_action = QComboBox()
         self.lost_action.addItem("Zum Preset zurück", "preset")
         self.lost_action.addItem("Position halten", "hold")
@@ -857,6 +869,8 @@ class NativeWindow(QMainWindow):
         zone_form_widget = QWidget()
         zone_form = QFormLayout(zone_form_widget)
         zone_form.addRow("Schwenk-/Neigegeschwindigkeit", self.follow_speed)
+        zone_form.addRow("Maximaler Schwenkimpuls", self.pan_pulse)
+        zone_form.addRow("Schwenkpause", self.pan_pause)
         zone_form.addRow("Anker-Toleranz", self.center_tolerance)
         zone_form.addRow("Zoom-Toleranz", self.zoom_tolerance)
         zone_form.addRow("Zoom-Verzögerung", self.zoom_delay)
@@ -902,6 +916,27 @@ class NativeWindow(QMainWindow):
         preset_row.addWidget(save_preset)
         preset_row.addWidget(goto_preset)
         layout.addLayout(preset_row)
+        calibration = QGroupBox("Kamera automatisch einrichten · experimentell")
+        calibration_layout = QVBoxLayout(calibration)
+        self.calibration_status = QLabel(
+            "Kamera vorbereiten: sicheren Bildausschnitt wählen und etwas hineinzoomen."
+        )
+        self.calibration_status.setWordWrap(True)
+        calibration_layout.addWidget(self.calibration_status)
+        calibration_buttons = QHBoxLayout()
+        self.calibration_start = QPushButton("Kalibrierung starten")
+        self.calibration_observe = QPushButton("Personenmessung starten")
+        self.calibration_apply = QPushButton("Vorschläge übernehmen")
+        self.calibration_cancel = QPushButton("Abbrechen / Stopp")
+        self.calibration_start.clicked.connect(self.start_calibration)
+        self.calibration_observe.clicked.connect(self.observe_calibration)
+        self.calibration_apply.clicked.connect(self.apply_calibration)
+        self.calibration_cancel.clicked.connect(lambda: self._calibration_action("cancel"))
+        for button in (self.calibration_start, self.calibration_observe,
+                       self.calibration_apply, self.calibration_cancel):
+            calibration_buttons.addWidget(button)
+        calibration_layout.addLayout(calibration_buttons)
+        layout.addWidget(calibration)
         save_follow = QPushButton("Follow-Einstellungen speichern")
         save_follow.clicked.connect(self.save_follow_settings)
         layout.addWidget(save_follow)
@@ -1129,6 +1164,7 @@ class NativeWindow(QMainWindow):
         self.camera_profiles = []
         self.selected_camera_id = ""
         self._follow_pending.clear()
+        self._calibration_pending.clear()
         self._director_running = False
         self._director_pending = False
         self._director_generation += 1
@@ -1583,6 +1619,8 @@ class NativeWindow(QMainWindow):
             "target_frame_height": self.tracking_preview.target_frame_height,
             "center_tolerance_px": self.center_tolerance.value(),
             "follow_speed": self.follow_speed.value() / 100,
+            "pan_pulse_ms": self.pan_pulse.value(),
+            "pan_pause_ms": self.pan_pause.value(),
             "zoom_tolerance_percent": self.zoom_tolerance.value(),
             "zoom_delay_seconds": self.zoom_delay.value(),
             "zoom_speed": self.zoom_speed.value() / 100,
@@ -1604,6 +1642,8 @@ class NativeWindow(QMainWindow):
         )
         self.center_tolerance.setValue(camera.get("center_tolerance_px", 150))
         self.follow_speed.setValue(round(camera.get("follow_speed", 0.15) * 100))
+        self.pan_pulse.setValue(camera.get("pan_pulse_ms", 300))
+        self.pan_pause.setValue(camera.get("pan_pause_ms", 100))
         self.zoom_tolerance.setValue(camera.get("zoom_tolerance_percent", 10))
         self.zoom_delay.setValue(camera.get("zoom_delay_seconds", 0))
         zoom_speed = camera.get("zoom_speed")
@@ -1650,6 +1690,8 @@ class NativeWindow(QMainWindow):
             "target_frame_height": values["target_frame_height"],
             "center_tolerance_px": values["center_tolerance_px"],
             "speed": values["follow_speed"],
+            "pan_pulse_ms": values["pan_pulse_ms"],
+            "pan_pause_ms": values["pan_pause_ms"],
             "zoom_tolerance_percent": values["zoom_tolerance_percent"],
             "zoom_delay_seconds": values["zoom_delay_seconds"],
             "zoom_speed": values["zoom_speed"],
@@ -1668,6 +1710,67 @@ class NativeWindow(QMainWindow):
                 6000,
             ),
         )
+
+    def start_calibration(self):
+        answer = QMessageBox.question(
+            self, "Kamera kalibrieren",
+            "Auto-Follow muss ausgeschaltet sein. Die Kamera speichert ein neues Preset, "
+            "schwenkt kurz nach rechts und links, neigt sich auf und ab und zoomt heraus. Es gibt keine "
+            "Schwenkgrenzen. Nur starten, wenn der Bewegungsbereich frei und sicher ist. "
+            "Während der Kameramessung sollen Personen nicht vor der Kamera laufen. "
+            "Das Videobild soll feste Details enthalten; etwas hineinzoomen, damit "
+            "Herauszoomen möglich ist. Du kannst jederzeit abbrechen.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._calibration_action("start")
+
+    def observe_calibration(self):
+        answer = QMessageBox.question(
+            self, "Personenbewegung messen",
+            "Ist die Kamera zum Preset zurückgekehrt und steht still? Wähle die Person "
+            "im Kamerabild aus. Sie soll sich anschließend 20 Sekunden lang wie üblich "
+            "bewegen. Auto-Follow bleibt dabei aus.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._calibration_action("observe")
+
+    def apply_calibration(self):
+        answer = QMessageBox.question(
+            self, "Kalibrierung übernehmen",
+            "Die angezeigten Vorschläge und das neue Rückkehr-Preset speichern? "
+            "Die Werte sind Näherungen und müssen anschließend praktisch geprüft werden.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._calibration_action("apply")
+
+    def _calibration_action(self, action):
+        camera_id = self.selected_camera_id
+        if not camera_id or camera_id in self._calibration_pending:
+            return
+        self._calibration_pending.add(camera_id)
+        self._update_selected_status()
+
+        def finished(_data, error):
+            self._calibration_pending.discard(camera_id)
+            self.statusBar().showMessage(error or "Kalibrierung aktualisiert", 8000)
+            if action == "apply" and not error:
+                def reload_form(data, request_error):
+                    self._cameras_received(data, request_error)
+                    if not request_error and self.selected_camera_id == camera_id:
+                        self._load_selected_camera()
+                        self.load_presets()
+
+                self.api.request("GET", "/api/cameras", callback=reload_form)
+            else:
+                self.refresh_status()
+
+        self.api.request("POST", f"/api/cameras/{camera_id}/calibration/{action}", {}, finished)
 
     def _tile_target_selected(self, camera_id, target_id):
         self.select_camera(camera_id)
@@ -2264,7 +2367,38 @@ class NativeWindow(QMainWindow):
             self.tracker_status.setText("Tracker: keine Kamera")
             self.follow_status.setText("Auto-Follow aus")
             self.follow_button.setEnabled(False)
+            for button in (self.calibration_start, self.calibration_observe,
+                           self.calibration_apply, self.calibration_cancel):
+                button.setEnabled(False)
             return
+        calibration = camera.get("calibration", {})
+        phase = calibration.get("phase", "idle")
+        text = calibration.get("message") or "Kamera vorbereiten und Kalibrierung starten."
+        results = calibration.get("results")
+        if results:
+            text += (
+                f"\nSchwenkreaktion ca. {results['pan_latency_ms']} ms · "
+                f"Zoomreaktion ca. {results['zoom_latency_ms']} ms · "
+                f"Person {results['person_speed_percent_per_second']} % Bild/s"
+                f"\nFollow {results['follow_speed']:.0%} · "
+                f"Schwenk {results['pan_pulse_ms']}/{results['pan_pause_ms']} ms · "
+                f"Zoom {results['zoom_speed']:.0%}, {results['zoom_pulse_ms']}/"
+                f"{results['zoom_pause_ms']} ms"
+            )
+            if results["warnings"]:
+                text += "\n" + "\n".join(results["warnings"])
+        self.calibration_status.setText(text)
+        busy = camera["id"] in self._calibration_pending
+        self.calibration_start.setEnabled(
+            not busy and phase in {"idle", "error", "cancelled", "applied"}
+            and camera.get("connected") and not camera.get("follow_enabled")
+            and camera.get("onvif_configured")
+        )
+        self.calibration_observe.setEnabled(not busy and phase == "awaiting_person")
+        self.calibration_apply.setEnabled(not busy and phase == "ready")
+        self.calibration_cancel.setEnabled(
+            not busy and phase in {"measuring", "awaiting_person", "observing", "ready"}
+        )
         self.rtsp_status.setText(
             f"Stream: {camera['width']}×{camera['height']} · {round(camera['fps'])} fps"
             if camera.get("connected")
@@ -2295,6 +2429,7 @@ class NativeWindow(QMainWindow):
         )
         self.follow_button.setEnabled(
             camera["id"] not in self._follow_pending
+            and (camera.get("follow_enabled") or phase not in CALIBRATION_ACTIVE_PHASES)
             and bool(
                 camera.get("follow_enabled")
                 or (camera.get("connected") and camera.get("onvif_configured"))

@@ -267,7 +267,7 @@ Beim Ändern der Kameraeinstellungen werden nur angegebene Felder geändert,
 zum Beispiel `{"follow_speed": 0.6, "detection_interval_ms": 100}`. Unterstützt
 werden `name`, `tracking_mode`, `detection_interval_ms`, `person_model_id`,
 `vmix_fullscreen_input`, `vmix_presentation_input`, `target_frame_height`,
-`center_tolerance_px`, `follow_speed`, `zoom_tolerance_percent`,
+`center_tolerance_px`, `follow_speed`, `pan_pulse_ms`, `pan_pause_ms`, `zoom_tolerance_percent`,
 `zoom_delay_seconds`, `zoom_speed`, `zoom_pulse_ms`, `zoom_pause_ms`,
 `lost_target_action`, `lost_target_delay_seconds` und `preset_token`.
 `zoom_speed` wird über die API als Wert von 0,00 bis 1,00 angegeben.
@@ -365,13 +365,42 @@ bei Zielverlust verwenden.
 Die Schwenk-/Neigegeschwindigkeit für Auto-Follow ist von 1–100 % einstellbar
 (ONVIF-Höchstwert 0,01–1,00); voreingestellt sind 15 %. Mit kleiner werdendem
 Abstand zur Toleranz wird langsamer und in kürzeren Impulsen nachgeführt.
-Die angestrebte Impulsdauer beträgt abhängig vom Abstand 80–300 ms; danach
-wartet die App mindestens 100 ms und auf ein neu empfangenes Bild mit Erkennung.
+Die angestrebte Impulsdauer beträgt abhängig vom Abstand 80 ms bis zur
+einstellbaren Höchstdauer (standardmäßig 300 ms); danach wartet die App die
+eingestellte Pause (standardmäßig 100 ms) und auf ein neu empfangenes Bild mit Erkennung.
 Die tatsächlichen Zeiten und Bewegungen hängen von Kamera, Netzwerk und
 Streamverzögerung ab. Die automatische Zoomgeschwindigkeit wird separat von
 0–100 % eingestellt und als ONVIF-Betrag von 0,00–1,00 übertragen. Bei 0 %
 ist das automatische Zoomen ausgeschaltet; die manuellen Zoomtasten bleiben
 unverändert. Gespeicherte Zoomgeschwindigkeiten bleiben erhalten.
+
+### Experimentelle Kamera-Kalibrierung
+
+Im Reiter „Follow / PTZ“ kann der Einrichtungsassistent für die ausgewählte
+Kamera manuell gestartet werden. Auto-Follow muss ausgeschaltet sein. Vorher
+einen sicheren Bildausschnitt mit festen Details wählen und etwas hineinzoomen;
+während der Kameramessung sollen keine Personen durchs Bild laufen.
+Das Erkennungsintervall muss höchstens 2000 ms betragen.
+Der Assistent legt ein neues ONVIF-Preset an und bewegt die Kamera kurz nach
+rechts, links, oben und unten sowie heraus. Anschließend fährt er das Preset
+an. Erst wenn die Kamera sichtbar stillsteht, eine Person im Vorschaubild
+auswählen und die 20-sekündige Personenmessung starten.
+
+Die vorgeschlagenen Geschwindigkeiten, Impulse, Pausen und das Rückkehr-Preset
+werden angezeigt und erst nach Bestätigung gespeichert. Die Reaktionszeiten
+sind Schätzungen vom PTZ-Befehl bis zur sichtbaren Bildänderung, einschließlich
+Stream- und Vorschauverzögerung; sie sind keine getrennten Netzwerk- oder
+Motorlatenzen. Die Einstellungen hängen unter anderem von Zoom, Bildrate,
+Szene und Netzwerk ab. Bei zu wenigen Bildpunkten, fehlender Bewegung,
+Streamverlust oder auffälligen Abweichungen bricht die Messung ab oder warnt.
+Bei unzuverlässiger Personenerkennung die Messung wiederholen.
+
+**Achtung:** Es werden keine Schwenkgrenzen durchgesetzt. Nur mit freiem,
+sicherem Bewegungsbereich und unter Aufsicht starten; „Abbrechen / Stopp“
+beendet den Ablauf. Ein Stopp kann bei Verbindungsverlust fehlschlagen, und
+nicht jede Kamera beachtet den ONVIF-Bewegungstimeout. Die Funktion wurde bisher
+nur mit simulierten Kamerabildern getestet, nicht mit einer echten Kamera. Vorschläge
+vor einem Liveeinsatz vorsichtig überprüfen.
 
 Wird das ausgewählte Ziel bei aktivem Auto-Follow nicht mehr erkannt, wählt
 die App automatisch das erkannte Ziel, dessen Mittelpunkt der Bildmitte am

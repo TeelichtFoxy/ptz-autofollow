@@ -37,6 +37,8 @@ class RemoteCameraSettings(BaseModel):
     zoom_speed: float | None = None
     zoom_pulse_ms: int | None = None
     zoom_pause_ms: int | None = None
+    pan_pulse_ms: int | None = None
+    pan_pause_ms: int | None = None
     lost_target_action: Literal["hold", "preset"] | None = None
     lost_target_delay_seconds: float | None = None
     preset_token: str | None = None
@@ -90,6 +92,9 @@ class RemoteApiServer:
             for name in ("error", "ptz_error", "follow_error", "detection_error", "head_pose_error"):
                 if status.get(name):
                     status[name] = "Details in der App"
+            calibration = status.get("calibration", {})
+            if calibration.get("phase") == "error" or "fehlgeschlagen" in calibration.get("message", ""):
+                status["calibration"] = {**status["calibration"], "message": "Details in der App"}
             return status
 
         @self.app.get("/v1/cameras", dependencies=protected)

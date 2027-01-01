@@ -39,6 +39,7 @@ from director import (
     fetch_vmix_status,
 )
 from cuda_inference import CudaWorkerNet, cuda_worker_path
+from calibration import CalibrationError, CameraCalibration
 from remote_api import RemoteApiServer
 from stream_capture import FFmpegStreamCapture, ffmpeg_path
 from yolo_filter import YoloScoreFilter
@@ -212,6 +213,8 @@ class CameraFollowSettings(BaseModel):
     zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
     zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
+    pan_pulse_ms: int | None = Field(default=None, ge=80, le=1000)
+    pan_pause_ms: int | None = Field(default=None, ge=100, le=5000)
 
 
 class CameraProfile(BaseModel):
@@ -236,6 +239,8 @@ class CameraProfile(BaseModel):
     zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int = Field(default=200, ge=50, le=2000)
     zoom_pause_ms: int = Field(default=500, ge=0, le=5000)
+    pan_pulse_ms: int = Field(default=300, ge=80, le=1000)
+    pan_pause_ms: int = Field(default=100, ge=100, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -262,6 +267,8 @@ class CameraProfileInput(BaseModel):
     zoom_speed: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_pulse_ms: int | None = Field(default=None, ge=50, le=2000)
     zoom_pause_ms: int | None = Field(default=None, ge=0, le=5000)
+    pan_pulse_ms: int | None = Field(default=None, ge=80, le=1000)
+    pan_pause_ms: int | None = Field(default=None, ge=100, le=5000)
     lost_target_action: Literal["hold", "preset"] = "preset"
     lost_target_delay_seconds: float = Field(default=3, ge=1, le=30)
     preset_token: str | None = None
@@ -889,6 +896,8 @@ async def list_cameras():
                 "zoom_speed": profile.zoom_speed,
                 "zoom_pulse_ms": profile.zoom_pulse_ms,
                 "zoom_pause_ms": profile.zoom_pause_ms,
+                "pan_pulse_ms": profile.pan_pulse_ms,
+                "pan_pause_ms": profile.pan_pause_ms,
                 "lost_target_action": profile.lost_target_action,
                 "lost_target_delay_seconds": profile.lost_target_delay_seconds,
                 "fallback_preset_token": profile.preset_token,
@@ -1042,6 +1051,8 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
                 if config.zoom_pause_ms is not None
                 else current.zoom_pause_ms
             ),
+            pan_pulse_ms=config.pan_pulse_ms if config.pan_pulse_ms is not None else current.pan_pulse_ms,
+            pan_pause_ms=config.pan_pause_ms if config.pan_pause_ms is not None else current.pan_pause_ms,
         )
         updated = CameraProfile.model_validate(values)
         result = [updated if profile.id == camera_id else profile for profile in profiles]
@@ -1110,6 +1121,8 @@ def select_camera_target(camera_id: str, selection: TargetSelection):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
+    if runtime.calibration.active() and runtime.calibration.snapshot()["phase"] != "awaiting_person":
+        raise HTTPException(status_code=409, detail="Während dieser Kalibrierungsphase ist keine Zielauswahl möglich")
     with runtime.state_lock:
         targets = runtime.state.targets
         connected = runtime.state.connected
@@ -1181,6 +1194,8 @@ async def configure_camera_follow(camera_id: str, settings: CameraFollowSettings
                     if settings.zoom_pause_ms is not None
                     else current.zoom_pause_ms
                 ),
+                "pan_pulse_ms": settings.pan_pulse_ms if settings.pan_pulse_ms is not None else current.pan_pulse_ms,
+                "pan_pause_ms": settings.pan_pause_ms if settings.pan_pause_ms is not None else current.pan_pause_ms,
                 "lost_target_action": settings.lost_target_action,
                 "lost_target_delay_seconds": settings.lost_target_delay_seconds,
                 "preset_token": settings.preset_token,
@@ -1199,6 +1214,8 @@ def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
+    if toggle.enabled and runtime.calibration.active():
+        raise HTTPException(status_code=409, detail="Bitte zuerst die Kalibrierung beenden")
     profile = runtime.get_profile()
     with runtime.state_lock:
         connected = runtime.state.connected
@@ -1243,6 +1260,10 @@ def move_camera_ptz(camera_id: str, command: PTZCommand):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
+    if runtime.calibration.active():
+        if not command.stop:
+            raise HTTPException(status_code=409, detail="Bitte zuerst die Kalibrierung abbrechen")
+        runtime.calibration.cancel()
     was_following = runtime.state.follow_enabled
     runtime.update_state(follow_enabled=False, follow_state="Manuell", follow_error="")
     try:
@@ -1273,6 +1294,8 @@ def goto_camera_preset(camera_id: str, request: PresetRequest):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
+    if runtime.calibration.active():
+        raise HTTPException(status_code=409, detail="Bitte zuerst die Kalibrierung beenden")
     runtime.update_state(follow_enabled=False, follow_state="Manuell · Preset-Fahrt")
     try:
         runtime.perform_ptz(stop=True)
@@ -1288,6 +1311,8 @@ def save_camera_preset(camera_id: str, request: SavePresetRequest):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
+    if runtime.calibration.active():
+        raise HTTPException(status_code=409, detail="Bitte zuerst die Kalibrierung beenden")
     runtime.update_state(follow_enabled=False, follow_state="Manuell · Preset speichern")
     try:
         runtime.perform_ptz(stop=True)
@@ -1301,6 +1326,97 @@ def save_camera_preset(camera_id: str, request: SavePresetRequest):
         return {"ok": True, "token": token}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Preset konnte nicht gespeichert werden: {exc}") from exc
+
+
+@app.post("/api/cameras/{camera_id}/calibration/start")
+@camera_control_endpoint
+def start_camera_calibration(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    profile = runtime.get_profile()
+    with runtime.state_lock:
+        if runtime.state.follow_enabled:
+            raise HTTPException(status_code=409, detail="Auto-Follow vor der Kalibrierung stoppen")
+        if not runtime.state.connected:
+            raise HTTPException(status_code=409, detail="Videostream ist nicht verbunden")
+    if not profile.onvif_host:
+        raise HTTPException(status_code=409, detail="ONVIF/PTZ ist nicht konfiguriert")
+    if profile.detection_interval_ms > 2000:
+        raise HTTPException(
+            status_code=409,
+            detail="Erkennungsintervall vor der Kalibrierung auf höchstens 2000 ms stellen",
+        )
+    try:
+        runtime.calibration.start()
+    except CalibrationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/cameras/{camera_id}/calibration/observe")
+@camera_control_endpoint
+def observe_camera_calibration(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    with runtime.follow_lock:
+        target_id = runtime.selected_target_id
+    try:
+        runtime.calibration.observe(target_id)
+    except CalibrationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/cameras/{camera_id}/calibration/cancel")
+@camera_control_endpoint
+def cancel_camera_calibration(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    if runtime.calibration.active():
+        runtime.calibration.cancel()
+        try:
+            runtime.perform_ptz(stop=True)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"PTZ-Stopp fehlgeschlagen: {exc}") from exc
+    return {"ok": True}
+
+
+@app.post("/api/cameras/{camera_id}/calibration/apply")
+async def apply_camera_calibration(camera_id: str):
+    def apply():
+        with vault_lock:
+            if not vault_unlocked:
+                raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+            runtime = get_camera_runtime(camera_id)
+            with runtime.control_lock:
+                try:
+                    values = runtime.calibration.begin_apply()
+                except CalibrationError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+                def update(profiles):
+                    current = next((p for p in profiles if p.id == camera_id), None)
+                    if current is None:
+                        raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+                    data = current.model_dump()
+                    for key in ("follow_speed", "pan_pulse_ms", "pan_pause_ms",
+                                "zoom_speed", "zoom_pulse_ms", "zoom_pause_ms", "preset_token"):
+                        data[key] = values[key]
+                    updated = CameraProfile.model_validate(data)
+                    return [updated if p.id == camera_id else p for p in profiles]
+
+                success = False
+                try:
+                    mutate_camera_profiles(update)
+                    success = True
+                finally:
+                    runtime.calibration.finish_apply(success)
+        return {"ok": True}
+
+    return await asyncio.to_thread(apply)
 
 
 @app.get("/api/cameras/{camera_id}/stream")
@@ -2205,7 +2321,7 @@ class PanTiltPulse:
             return True
         return False
 
-    def apply(self, pan, tilt, distance, now, frame_received_at):
+    def apply(self, pan, tilt, distance, now, frame_received_at, max_duration=0.3):
         if self.pan or self.tilt:
             self.pan = self.pan if self.pan * pan > 0 else 0
             self.tilt = self.tilt if self.tilt * tilt > 0 else 0
@@ -2213,13 +2329,13 @@ class PanTiltPulse:
                 self.stop_pending = True
         elif not self.stop_pending and frame_received_at > self.ready_at and (pan or tilt):
             self.pan, self.tilt = pan, tilt
-            self.deadline = now + 0.08 + 0.22 * distance
+            self.deadline = now + 0.08 + (max_duration - 0.08) * distance
         return self.pan, self.tilt
 
-    def stopped(self, now):
+    def stopped(self, now, pause=0.1):
         if self.stop_pending:
             self.stop_pending = False
-            self.ready_at = now + 0.1
+            self.ready_at = now + pause
 
 
 class ZoomDelay:
@@ -2380,6 +2496,7 @@ class CameraRuntime:
         self.ptz_cache_key = None
         self.ptz_cache_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.calibration = CameraCalibration(self)
         self.threads = []
 
     def get_profile(self):
@@ -2390,6 +2507,10 @@ class CameraRuntime:
         if self.get_profile() == profile:
             return
         with self.control_lock:
+            if self.calibration.active():
+                self.calibration.cancel()
+                if not self.calibration.wait():
+                    raise RuntimeError("Kalibrierung konnte nicht rechtzeitig gestoppt werden")
             self._update_profile(profile)
 
     def _update_profile(self, profile):
@@ -2488,6 +2609,7 @@ class CameraRuntime:
 
     def stop(self):
         self.stop_event.set()
+        self.calibration.cancel()
         self.invalidate_detection()
         self.detector.close()
         self.pose_detector.close()
@@ -2559,6 +2681,9 @@ class CameraRuntime:
             "zoom_speed": profile.zoom_speed,
             "zoom_pulse_ms": profile.zoom_pulse_ms,
             "zoom_pause_ms": profile.zoom_pause_ms,
+            "pan_pulse_ms": profile.pan_pulse_ms,
+            "pan_pause_ms": profile.pan_pause_ms,
+            "calibration": self.calibration.snapshot(),
             "lost_target_action": profile.lost_target_action,
             "lost_target_delay_seconds": profile.lost_target_delay_seconds,
             "fallback_preset_token": profile.preset_token,
@@ -3085,6 +3210,16 @@ class CameraRuntime:
         with self.motion_lock:
             self._goto_preset_locked(token)
 
+    def save_calibration_preset(self, cancel_event):
+        with self.motion_lock:
+            if cancel_event.is_set() or self.stop_event.is_set():
+                raise CalibrationError("Kalibrierung abgebrochen")
+            _, ptz, profile_token = self.ptz_context()
+            request = ptz.create_type("SetPreset")
+            request.ProfileToken = profile_token
+            request.PresetName = f"Auto-Follow Kalibrierung {uuid.uuid4().hex[:8]}"
+            return ptz.SetPreset(request)
+
     def auto_goto_preset(self, token, fresh_frame_at=None):
         with self.motion_lock:
             with self.state_lock:
@@ -3372,7 +3507,7 @@ class CameraRuntime:
                 )
                 pan, tilt = pan_tilt_pulse.apply(
                     velocity[0], velocity[1], max(abs(error[0]), abs(error[1])),
-                    now, detection_frame_at,
+                    now, detection_frame_at, profile.pan_pulse_ms / 1000,
                 )
                 zoom = (
                     0 if zoom_expired else zoom_pulse.apply(
@@ -3426,7 +3561,7 @@ class CameraRuntime:
                         )
                     last_velocity = velocity
                     last_command_at = time.monotonic()
-                    pan_tilt_pulse.stopped(last_command_at)
+                    pan_tilt_pulse.stopped(last_command_at, profile.pan_pause_ms / 1000)
                 except StaleDetectionError:
                     stale_stop_pending = last_velocity not in (None, (0, 0, 0))
                     continue
