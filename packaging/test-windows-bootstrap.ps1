@@ -11,13 +11,9 @@ $slices = @(Get-ChildItem -LiteralPath $dist -Filter "$PayloadName-*.bin" | Sort
 if ($slices.Count -eq 0) { throw 'No data slices to test' }
 
 $testRoot = Join-Path $env:RUNNER_TEMP 'ptz-bootstrap-test'
-$good = Join-Path $testRoot 'good'
-$bad = Join-Path $testRoot 'bad'
+$bad = Join-Path $dist 'test-corrupt-download'
 $launcherDir = Join-Path $testRoot 'launcher'
-New-Item -ItemType Directory -Force $good, $bad, $launcherDir | Out-Null
-foreach ($slice in $slices) {
-    Copy-Item -LiteralPath $slice.FullName -Destination $good
-}
+New-Item -ItemType Directory -Force $bad, $launcherDir | Out-Null
 Set-Content -LiteralPath (Join-Path $bad $slices[0].Name) -Value 'corrupted'
 
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -25,7 +21,7 @@ $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
 $server = Start-Process -FilePath (Get-Command python).Source `
-    -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$testRoot`"") `
+    -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$dist`"") `
     -RedirectStandardOutput (Join-Path $testRoot 'server.out') `
     -RedirectStandardError (Join-Path $testRoot 'server.err') -PassThru
 try {
@@ -44,9 +40,11 @@ try {
 
     foreach ($case in @('bad', 'good')) {
         $name = "bootstrap-$case"
+        $baseUrl = "http://127.0.0.1:$port"
+        if ($case -eq 'bad') { $baseUrl += '/test-corrupt-download' }
         & (Join-Path $PSScriptRoot 'build-windows-bootstrap.ps1') `
             -Version $Version -PayloadName $PayloadName -InstallerName $name `
-            -BaseUrl "http://127.0.0.1:$port/$case"
+            -BaseUrl $baseUrl
         $launcher = Join-Path $launcherDir "$name.exe"
         Copy-Item -LiteralPath (Join-Path $dist "$name.exe") -Destination $launcher
         $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS',
