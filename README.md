@@ -40,12 +40,13 @@ gegebenenfalls noch nicht alle hier beschriebenen Videoquellen.
 Die App läuft unter Windows, macOS und Linux. Vorgefertigte Installer gibt es
 auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest):
 
-- Windows 10/11 (64 Bit): Setup-`.exe` und alle zugehörigen `.bin`-Dateien
+- Windows 10/11 (64 Bit): Online-Setup-`.exe`
 - macOS (Apple Silicon, ARM64): `.dmg` (Intel-Macs werden nicht unterstützt)
 - Linux (x86_64): `.AppImage`
 
-Unter Windows alle Dateien des Setups in denselben Ordner herunterladen und
-die `.exe` starten. Danach die App installieren beziehungsweise starten und
+Unter Windows die Setup-`.exe` starten. Sie lädt die benötigten `.bin`-Dateien
+(zusammen etwa 2,8 GB) automatisch herunter und prüft sie vor der Installation;
+dazu ist eine Internetverbindung erforderlich. Danach die App installieren und
 **PTZ Autofollow** öffnen. Die App startet in einem nativen Fenster und
 öffnet keinen externen Browser. Eine lokale API verbindet Oberfläche und
 Kameradienst und lauscht ausschließlich auf dem eigenen Rechner.

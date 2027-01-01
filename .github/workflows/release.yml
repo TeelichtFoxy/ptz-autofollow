@@ -114,13 +114,14 @@ jobs:
           choco install innosetup --yes --no-progress
           $version = "$env:APP_VERSION" -replace '^v', ''
           $fileVersion = $version.Split('-')[0]
-          $installerName = "PTZ-RTSP-Autofollow-Setup-Windows-x64"
-          if ($version.Contains('-')) { $installerName += "-$version" }
+          $payloadName = "PTZ-RTSP-Autofollow-Payload-Windows-x64-$version"
+          $installerName = "PTZ-RTSP-Autofollow-Setup-Windows-x64-$version"
           Push-Location packaging
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DInstallerFilename=$installerName" windows.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DInstallerFilename=$payloadName" windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
-          python -c "from pathlib import Path; p = Path('dist'); exe = list(p.glob('PTZ-RTSP-Autofollow-Setup-Windows-x64*.exe')); slices = list(p.glob('PTZ-RTSP-Autofollow-Setup-Windows-x64*.bin')); assert len(exe) == 1 and slices, 'Windows installer or data slices missing'; assert all(f.stat().st_size < 2147483648 for f in exe + slices), 'Windows release asset exceeds GitHub size limit'"
+          ./packaging/build-windows-bootstrap.ps1 -Version $version -PayloadName $payloadName -InstallerName $installerName -BaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME"
+          python -c "from pathlib import Path; p = Path('dist'); exe = list(p.glob('PTZ-RTSP-Autofollow-Setup-Windows-x64*.exe')); slices = list(p.glob('PTZ-RTSP-Autofollow-Payload-Windows-x64*.bin')); assert len(exe) == 1 and slices, 'Windows installer or data slices missing'; assert all(f.stat().st_size < 2147483648 for f in exe + slices), 'Windows release asset exceeds GitHub size limit'"
       - name: Create macOS disk image
         if: runner.os == 'macOS'
         run: |
@@ -153,10 +154,17 @@ jobs:
         with:
           name: installer-${{ matrix.platform }}
           path: |
-            dist/*.exe
-            dist/PTZ-RTSP-Autofollow-Setup-Windows-x64*.bin
+            dist/PTZ-RTSP-Autofollow-Setup-Windows-x64*.exe
+            dist/PTZ-RTSP-Autofollow-Payload-Windows-x64*.bin
             dist/*.dmg
             dist/*.AppImage
+          if-no-files-found: error
+      - name: Upload Windows payload for installation test
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-payload
+          path: dist/PTZ-RTSP-Autofollow-Payload-Windows-x64*.exe
           if-no-files-found: error
 
   smoke-windows:
@@ -164,29 +172,30 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
       - name: Download Windows installer
         uses: actions/download-artifact@v4
         with:
           name: installer-windows-x64
-          path: installer
+          path: dist
+      - name: Download Windows payload
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-smoke-payload
+          path: dist
       - name: Install and verify Windows package
         shell: pwsh
         run: |
-          $setup = @(Get-ChildItem installer -Filter "*.exe")
-          if ($setup.Count -ne 1) { throw "Expected one Windows setup executable" }
-          if (@(Get-ChildItem installer -Filter "*.bin").Count -lt 1) { throw "Windows data slices missing" }
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          if ("${{ github.ref }}" -notlike 'refs/tags/*') { $version = '0.0.0' }
+          $payloadName = "PTZ-RTSP-Autofollow-Payload-Windows-x64-$version"
           $destination = Join-Path $env:RUNNER_TEMP "ptz-install-smoke"
-          $log = Join-Path $env:RUNNER_TEMP "ptz-install-smoke.log"
-          $arguments = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/NOICONS", "/DIR=`"$destination`"", "/LOG=`"$log`"")
-          $process = Start-Process -FilePath $setup[0].FullName -ArgumentList $arguments -PassThru
-          if (-not $process.WaitForExit(600000)) {
-            $process.Kill()
-            throw "Windows installer did not finish within 10 minutes"
-          }
-          if ($process.ExitCode -ne 0) {
-            if (Test-Path $log) { Get-Content $log -Tail 100 }
-            throw "Windows installer failed with exit code $($process.ExitCode)"
-          }
+          ./packaging/test-windows-bootstrap.ps1 -Version $version -PayloadName $payloadName -Destination $destination
           $required = @(
             "PTZ RTSP Autofollow.exe",
             "_internal/native/ptz_yolo_filter.dll",
@@ -212,6 +221,7 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+          pattern: installer-*
       - name: Generate SHA-256 checksums
         run: |
           cd release-assets
