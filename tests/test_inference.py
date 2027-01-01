@@ -1,5 +1,6 @@
 import asyncio
 import io
+import os
 import pickle
 import subprocess
 import sys
@@ -17,9 +18,98 @@ import numpy as np
 import app
 import cuda_worker
 from cuda_inference import CudaWorkerNet
+from yolo_filter import YoloScoreFilter, load_native_filter
 
 
 class InferenceDeviceTests(unittest.TestCase):
+    def test_source_app_uses_numpy_if_rust_library_is_missing(self):
+        with patch.object(sys, "frozen", False, create=True), self.assertLogs(
+            "uvicorn.error", level="INFO"
+        ):
+            result = load_native_filter.__wrapped__(
+                lambda _path: Path("/not-present/accelerator")
+            )
+        self.assertIsNone(result)
+
+    def test_packaged_app_reports_a_missing_rust_library(self):
+        with patch.object(sys, "frozen", True, create=True):
+            with self.assertRaisesRegex(RuntimeError, "Rust-YOLO-Beschleunigung fehlt"):
+                load_native_filter.__wrapped__(lambda _path: Path("/not-present/accelerator"))
+
+    def test_yolo_score_filter_matches_scalar_threshold_and_fallback(self):
+        scores = np.array([
+            0, np.nextafter(np.float32(0.35), np.float32(0)),
+            np.float32(0.35), np.nextafter(np.float32(0.35), np.float32(1)),
+            0.9, np.nan, np.inf, -np.inf,
+        ], dtype=np.float32)
+        raw = np.zeros((1, 84, len(scores)), dtype=np.float32)
+        raw[0, 4] = scores
+        predictions = raw[0].T
+        expected = [
+            index for index, prediction in enumerate(predictions)
+            if not float(prediction[4]) < 0.35
+        ]
+        native_filter = YoloScoreFilter(app.resource_path)
+        if native_filter.native is not None:
+            self.assertEqual(native_filter.select(predictions).tolist(), expected)
+            self.assertEqual(native_filter.select(np.ascontiguousarray(predictions)).tolist(), expected)
+            self.assertEqual(native_filter.select(predictions.astype(np.float64)).tolist(), expected)
+        with patch("yolo_filter.load_native_filter", return_value=None):
+            fallback = YoloScoreFilter(app.resource_path)
+        self.assertEqual(fallback.select(predictions).tolist(), expected)
+        self.assertEqual(
+            fallback.select(np.ascontiguousarray(predictions)).tolist(), expected
+        )
+        self.assertEqual(fallback.select(predictions.astype(np.float64)).tolist(), expected)
+        self.assertEqual(list(fallback.select(predictions[:0])), [])
+
+    def test_yolo_rust_and_fallback_preserve_detected_boxes(self):
+        raw = np.zeros((1, 84, 8400), dtype=np.float32)
+        raw[0, :5, 0] = [320, 320, 120, 240, 0.9]
+        raw[0, :5, 1] = [322, 320, 120, 240, 0.8]
+        raw[0, :5, 2] = [100, 160, 80, 120, 0.6]
+        net = SimpleNamespace(setInput=Mock(), forward=Mock(return_value=raw))
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        native_filter = YoloScoreFilter(app.resource_path)
+        if native_filter.native is None:
+            if os.environ.get("PTZ_REQUIRE_RUST") == "1":
+                self.fail("Rust-YOLO-Bibliothek ist nicht gebaut")
+            self.skipTest("Rust-YOLO-Bibliothek ist nicht gebaut")
+        with patch("yolo_filter.load_native_filter", return_value=None):
+            fallback = YoloScoreFilter(app.resource_path)
+        scalar = SimpleNamespace(select=lambda predictions: [
+            index for index, prediction in enumerate(predictions)
+            if not float(prediction[4]) < 0.35
+        ])
+        for mode in ("full_body", "upper_body"):
+            results = []
+            for score_filter in (scalar, fallback, native_filter):
+                detector = SimpleNamespace(
+                    ensure_models=Mock(), person_net=net, yolo_score_filter=score_filter
+                )
+                results.append(app._detect_targets(frame, mode, "yolo11n", detector))
+            self.assertEqual(len(results[0]), 2)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[2])
+
+    def test_native_filter_handles_varying_sizes_and_many_candidates(self):
+        score_filter = YoloScoreFilter(app.resource_path)
+        if score_filter.native is None:
+            if os.environ.get("PTZ_REQUIRE_RUST") == "1":
+                self.fail("Rust-YOLO-Bibliothek ist nicht gebaut")
+            self.skipTest("Rust-YOLO-Bibliothek ist nicht gebaut")
+        random = np.random.default_rng(42)
+        for size in (0, 1, 8400, 5, 8500):
+            with self.subTest(size=size):
+                raw = np.zeros((1, 84, size), dtype=np.float32)
+                raw[0, 4] = random.random(size, dtype=np.float32)
+                predictions = raw[0].T
+                expected = [
+                    index for index, value in enumerate(predictions[:, 4])
+                    if not float(value) < 0.35
+                ]
+                self.assertEqual(score_filter.select(predictions).tolist(), expected)
+
     def test_cuda_request_timeout_also_bounds_a_blocked_write(self):
         popen = subprocess.Popen
         program = (

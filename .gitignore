@@ -13,3 +13,4 @@ vault.json.tmp
 /dist/
 /AppDir/
 /appimagetool
+/native/yolo_filter/target/

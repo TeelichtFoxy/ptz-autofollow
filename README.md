@@ -139,6 +139,16 @@ Modellkatalog enthält nur geprüfte, kompatible Einträge und lädt keine
 beliebigen Dateien aus dem Internet. Bilder und Videodaten werden nicht an
 einen Erkennungsdienst übertragen.
 
+Die Installer enthalten eine Rust-Beschleunigung für die YOLO11n-Auswertung.
+Im Quellcodebetrieb kann sie gebaut werden mit:
+
+```bash
+cargo build --release --manifest-path native/yolo_filter/Cargo.toml
+```
+
+Ohne die Bibliothek verwendet die App den NumPy-Fallback und protokolliert
+dies beim Start. Für Installer-Builds ist die Rust-Bibliothek erforderlich.
+
 ## Videoquellen
 
 Im Kamera-Reiter unter „Videoquelle“ das Protokoll wählen und die Angaben des

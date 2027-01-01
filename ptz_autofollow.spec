@@ -5,10 +5,14 @@ import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files
+from yolo_filter import library_name
 
 
 project_root = Path(SPECPATH)
 app_version = os.environ.get("APP_VERSION", "0.0.0").removeprefix("v").split("-", 1)[0]
+rust_filter = project_root / "native" / "yolo_filter" / "target" / "release" / library_name()
+if not rust_filter.is_file():
+    raise RuntimeError("Rust-YOLO-Beschleunigung fehlt; zuerst das Rust-Modul bauen")
 ffmpeg_bundle = Path(
     os.environ.get("PTZ_FFMPEG_BUNDLE_DIR", project_root / "build" / "ffmpeg-bundle")
 )
@@ -34,7 +38,7 @@ if sys.platform == "win32":
 analysis = Analysis(
     [str(project_root / "desktop_launcher.py")],
     pathex=[str(project_root)],
-    binaries=onvif_binaries + uvicorn_binaries + onnxruntime_binaries,
+    binaries=onvif_binaries + uvicorn_binaries + onnxruntime_binaries + [(str(rust_filter), "native")],
     datas=[
         (str(project_root / "static"), "static"),
         (str(ffmpeg_bundle), "ffmpeg"),

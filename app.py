@@ -40,6 +40,7 @@ from director import (
 from cuda_inference import CudaWorkerNet, cuda_worker_path
 from remote_api import RemoteApiServer
 from stream_capture import FFmpegStreamCapture, ffmpeg_path
+from yolo_filter import YoloScoreFilter
 
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
@@ -1680,6 +1681,7 @@ class Detector:
         self.person_model_id = None
         self.person_device = None
         self.face_detector = None
+        self.yolo_score_filter = YoloScoreFilter(resource_path)
         self.lock = threading.Lock()
         self.resource_lock = threading.Lock()
         self.closed = threading.Event()
@@ -1986,10 +1988,9 @@ def _detect_targets(frame, mode, selected_person_model_id, detector):
     predictions = detector.person_net.forward()[0].T
     boxes = []
     scores = []
-    for prediction in predictions:
+    for index in detector.yolo_score_filter.select(predictions):
+        prediction = predictions[index]
         confidence = float(prediction[4])
-        if confidence < 0.35:
-            continue
         center_x, center_y, box_width, box_height = prediction[:4]
         x = (float(center_x) - float(box_width) / 2 - pad_x) / scale
         y = (float(center_y) - float(box_height) / 2 - pad_y) / scale
