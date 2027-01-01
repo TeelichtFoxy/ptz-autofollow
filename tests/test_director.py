@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 import app
 from director import (
+    CutDecision,
     DirectorDecisionEngine,
     DirectorSettings,
     face_frontalness,
@@ -77,6 +78,104 @@ class DirectorTests(unittest.TestCase):
                     thread.join(timeout=3)
                     self.assertFalse(thread.is_alive())
 
+    def test_head_pose_resizes_the_latest_frame_for_inference(self):
+        runtime = app.CameraRuntime(self.first)
+        runtime.director_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        runtime.director_frame_at = time.monotonic()
+        runtime.state.connected = True
+        runtime.state.width = 1920
+        runtime.state.height = 1080
+        runtime.state.targets = [{"id": 1, "x": 100, "y": 100, "w": 200, "h": 400}]
+        processed = threading.Event()
+        shapes = []
+
+        def fake_pose(frame, _bounds, _detector):
+            shapes.append(frame.shape)
+            processed.set()
+            return 0.9
+
+        thread = threading.Thread(target=runtime.head_pose_loop, daemon=True)
+        with (
+            patch.object(app.director_runtime, "is_enabled", return_value=True),
+            patch("app.detect_head_pose_score", side_effect=fake_pose),
+        ):
+            try:
+                thread.start()
+                self.assertTrue(processed.wait(timeout=2))
+            finally:
+                runtime.stop_event.set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(shapes, [(360, 640, 3)])
+
+    def test_head_pose_discards_frame_invalidated_during_resize(self):
+        runtime = app.CameraRuntime(self.first)
+        runtime.director_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        runtime.director_frame_at = time.monotonic()
+        runtime.state.connected = True
+        runtime.state.width = 1920
+        runtime.state.height = 1080
+        runtime.state.targets = [{"id": 1, "x": 100, "y": 100, "w": 200, "h": 400}]
+        resizing = threading.Event()
+        resume = threading.Event()
+        resized = threading.Event()
+        original_resize = app.cv2.resize
+
+        def blocked_resize(*args, **kwargs):
+            resizing.set()
+            resume.wait(timeout=3)
+            result = original_resize(*args, **kwargs)
+            resized.set()
+            return result
+
+        thread = threading.Thread(target=runtime.head_pose_loop, daemon=True)
+        with (
+            patch.object(app.director_runtime, "is_enabled", return_value=True),
+            patch("app.cv2.resize", side_effect=blocked_resize),
+            patch("app.detect_head_pose_score") as fake_pose,
+        ):
+            try:
+                thread.start()
+                self.assertTrue(resizing.wait(timeout=2))
+                runtime.invalidate_detection()
+                self.assertEqual(runtime.get_director_frame(), (None, 0.0))
+                resume.set()
+                self.assertTrue(resized.wait(timeout=2))
+                time.sleep(0.05)
+                fake_pose.assert_not_called()
+                self.assertEqual(runtime.state.head_pose_score, 0.0)
+            finally:
+                runtime.stop_event.set()
+                resume.set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
+    def test_head_pose_reports_resize_errors(self):
+        runtime = app.CameraRuntime(self.first)
+        runtime.director_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        runtime.director_frame_at = time.monotonic()
+        runtime.state.connected = True
+        runtime.state.width = 1920
+        runtime.state.height = 1080
+        runtime.state.targets = [{"id": 1, "x": 100, "y": 100, "w": 200, "h": 400}]
+        thread = threading.Thread(target=runtime.head_pose_loop, daemon=True)
+        with (
+            patch.object(app.director_runtime, "is_enabled", return_value=True),
+            patch("app.cv2.resize", side_effect=RuntimeError("resize failed")),
+            self.assertLogs("uvicorn.error", level="ERROR"),
+        ):
+            try:
+                thread.start()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and not runtime.state.head_pose_error:
+                    time.sleep(0.01)
+                self.assertEqual(runtime.state.head_pose_error, "resize failed")
+                self.assertTrue(thread.is_alive())
+            finally:
+                runtime.stop_event.set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
     def test_camera_director_status_does_not_wait_for_director_network_lock(self):
         director = app.DirectorRuntime()
         director.settings.enabled = True
@@ -89,6 +188,105 @@ class DirectorTests(unittest.TestCase):
                 thread.join(timeout=0.5)
                 self.assertFalse(thread.is_alive())
             self.assertEqual(result, [True])
+
+    def test_slow_cut_does_not_block_status_or_unchanged_configuration(self):
+        director = app.DirectorRuntime()
+        settings = DirectorSettings(enabled=True)
+        entered = threading.Event()
+        release = threading.Event()
+        inspected = threading.Event()
+        disabled = threading.Event()
+        director.decision.choose = unittest.mock.Mock(
+            return_value=CutDecision("camera", "input", "fullscreen", 0.9)
+        )
+        vmix_state = unittest.mock.Mock(
+            active_input_key="input", active_input_title="Input", inputs=[]
+        )
+
+        def cut(*_args):
+            entered.set()
+            release.wait(timeout=5)
+
+        def inspect():
+            director.snapshot()
+            director.configure(settings)
+            inspected.set()
+
+        def disable():
+            director.configure(DirectorSettings(enabled=False))
+            disabled.set()
+
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "camera_profiles", return_value=[]),
+            patch.object(app, "camera_runtimes", {}),
+            patch("app.fetch_vmix_status", return_value=vmix_state),
+            patch("app.cut_vmix_input", side_effect=cut),
+        ):
+            inspect_thread = threading.Thread(target=inspect)
+            disable_thread = threading.Thread(target=disable)
+            try:
+                director.configure(settings)
+                self.assertTrue(entered.wait(timeout=2))
+                inspect_thread.start()
+                self.assertTrue(inspected.wait(timeout=1.5))
+                disable_thread.start()
+                self.assertFalse(disabled.wait(timeout=0.1))
+                release.set()
+                self.assertTrue(disabled.wait(timeout=2))
+            finally:
+                release.set()
+                inspect_thread.join(timeout=3)
+                if disable_thread.ident is not None:
+                    disable_thread.join(timeout=3)
+                director.stop()
+            self.assertFalse(inspect_thread.is_alive())
+            self.assertFalse(disable_thread.is_alive())
+            self.assertFalse(director.is_enabled())
+
+    def test_director_does_not_cut_using_old_settings_after_a_slow_status_fetch(self):
+        director = app.DirectorRuntime()
+        old = DirectorSettings(enabled=True, vmix_host="old.local")
+        new = DirectorSettings(enabled=True, vmix_host="new.local")
+        old_fetch = threading.Event()
+        release_old = threading.Event()
+        new_fetch = threading.Event()
+        release_new = threading.Event()
+        director.decision.choose = unittest.mock.Mock(
+            return_value=CutDecision("camera", "input", "fullscreen", 0.9)
+        )
+        vmix_state = unittest.mock.Mock(
+            active_input_key="input", active_input_title="Input", inputs=[]
+        )
+
+        def fetch(settings):
+            if settings.vmix_host == "old.local":
+                old_fetch.set()
+                release_old.wait(timeout=5)
+            else:
+                new_fetch.set()
+                release_new.wait(timeout=5)
+            return vmix_state
+
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "camera_profiles", return_value=[]),
+            patch.object(app, "camera_runtimes", {}),
+            patch("app.fetch_vmix_status", side_effect=fetch),
+            patch("app.cut_vmix_input") as cut,
+        ):
+            try:
+                director.configure(old)
+                self.assertTrue(old_fetch.wait(timeout=2))
+                director.configure(new)
+                release_old.set()
+                self.assertTrue(new_fetch.wait(timeout=2))
+                cut.assert_not_called()
+            finally:
+                director.stop_event.set()
+                release_old.set()
+                release_new.set()
+                director.stop()
 
     def test_director_enabled_status_tracks_configuration(self):
         director = app.DirectorRuntime()

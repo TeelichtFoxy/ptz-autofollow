@@ -36,6 +36,18 @@ class StreamCaptureTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             stream_capture.read_frame(io.BytesIO(b"P6\n1 1\n255\n\x00"))
 
+    def test_ppm_pixel_data_handles_partial_reads(self):
+        class ShortReadStream(io.BytesIO):
+            def readinto(self, buffer):
+                return super().readinto(buffer[:2])
+
+        frame = stream_capture.read_frame(
+            ShortReadStream(b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00")
+        )
+        np.testing.assert_array_equal(frame, [[[0, 0, 255], [0, 255, 0]]])
+        with self.assertRaises(EOFError):
+            stream_capture.read_frame(ShortReadStream(b"P6\n2 1\n255\n\xff\x00\x00"))
+
     def test_protocol_probe_errors_are_explicit(self):
         stream_capture.supported_protocols.cache_clear()
         with patch("stream_capture.subprocess.run", side_effect=OSError("unavailable")):

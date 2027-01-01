@@ -40,11 +40,12 @@ gegebenenfalls noch nicht alle hier beschriebenen Videoquellen.
 Die App läuft unter Windows, macOS und Linux. Vorgefertigte Installer gibt es
 auf der [GitHub-Releases-Seite](https://github.com/TeelichtFoxy/ptz-autofollow/releases/latest):
 
-- Windows 10/11 (64 Bit): Setup-`.exe`
+- Windows 10/11 (64 Bit): Setup-`.exe` und alle zugehörigen `.bin`-Dateien
 - macOS (Apple Silicon, ARM64): `.dmg` (Intel-Macs werden nicht unterstützt)
 - Linux (x86_64): `.AppImage`
 
-Installer herunterladen, installieren beziehungsweise starten und
+Unter Windows alle Dateien des Setups in denselben Ordner herunterladen und
+die `.exe` starten. Danach die App installieren beziehungsweise starten und
 **PTZ Autofollow** öffnen. Die App startet in einem nativen Fenster und
 öffnet keinen externen Browser. Eine lokale API verbindet Oberfläche und
 Kameradienst und lauscht ausschließlich auf dem eigenen Rechner.
@@ -190,6 +191,12 @@ verwaltet. Jede Kamera verarbeitet ihre Vorschau und Erkennung unabhängig;
 auch die Kopfposenbewertung des Directors läuft separat pro Kamera.
 Bei vielen oder hochauflösenden Streams können gemeinsam genutzte CPU, GPU
 oder Speicher dennoch den tatsächlich gemessenen Erkennungsabstand vergrößern.
+Langsame PTZ-Anfragen der Kameraprofile und vMix-Anfragen des Directors
+blockieren nicht den API-Ereignisloop oder die Verarbeitung anderer Kameras.
+Befehle und Konfigurationswechsel für dieselbe
+Kamera werden zum Schutz der PTZ-Bewegung weiterhin nacheinander ausgeführt;
+auch gemeinsame Tresor-Schreibvorgänge bleiben serialisiert. Die Bereiche
+teilen sich weiterhin den Anwendungsprozess und die verfügbare Hardware.
 Das Intervall ist die Mindestpause zwischen Inferenzläufen, keine Garantie für
 eine Ende-zu-Ende-Latenz von 20 ms; Modelllaufzeit, Kamerabildrate und
 Stream-Pufferung begrenzen die erreichbare Reaktionszeit.
@@ -298,7 +305,9 @@ Augen-Blickrichtung wird nicht erkannt. Dafür wird kein zweiter Videostream
 geöffnet, aber die zusätzliche Gesichtserkennung benötigt Rechenzeit. Bei
 aktivem Auto-Director werden die Kopfdaten etwa alle 250 ms pro Kamera
 aktualisiert; die tatsächliche Schnittreaktion kann wegen Inferenz- und
-Kamerabildrate länger sein.
+Kamerabildrate länger sein. Das jeweils neueste Bild wird erst für eine
+anstehende Kopfposenerkennung verkleinert; zu alte oder durch einen
+Kamerawechsel ungültige Bilder werden nicht für Entscheidungen verwendet.
 
 In vMix muss die Web-API aktiviert sein (standardmäßig Port 8088). Die App kann
 auf demselben Rechner oder über Host/IP im lokalen Netz darauf zugreifen. Da die

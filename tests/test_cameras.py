@@ -94,6 +94,62 @@ class CameraProfileTests(unittest.TestCase):
                 ["Alt", "Neu"],
             )
 
+    def test_unchanged_camera_does_not_block_updating_another_camera(self):
+        slow_profile = app.CameraProfile(id="slow", name="Slow")
+        fast_profile = app.CameraProfile(id="fast", name="Fast")
+        slow = app.CameraRuntime(slow_profile)
+        fast = app.CameraRuntime(fast_profile)
+        updated = fast_profile.model_copy(update={"name": "Neu"})
+        settings = app.VaultSettings(cameras=[slow_profile, updated]).model_dump()
+        finished = threading.Event()
+
+        def sync():
+            app.sync_camera_runtimes()
+            finished.set()
+
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "vault_data", settings),
+            patch.object(app, "camera_runtimes", {"slow": slow, "fast": fast}),
+            patch.object(app.director_runtime, "configure"),
+        ):
+            with slow.control_lock:
+                thread = threading.Thread(target=sync)
+                thread.start()
+                completed_while_busy = finished.wait(timeout=1.5)
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(completed_while_busy)
+            self.assertEqual(fast.get_profile().name, "Neu")
+
+    def test_slow_vmix_request_does_not_block_local_camera_status(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fetch(_settings):
+            entered.set()
+            release.wait(timeout=5)
+            return Mock(inputs=[], active_input_key=None, active_input_title="")
+
+        async def run():
+            request = asyncio.create_task(app.list_vmix_inputs())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                status = await asyncio.wait_for(app.get_camera_status("camera"), timeout=1.5)
+                self.assertEqual(status["id"], "camera")
+                self.assertFalse(request.done())
+            finally:
+                release.set()
+                await request
+
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "get_camera_runtime", return_value=runtime),
+            patch.object(app, "fetch_vmix_status", side_effect=fetch),
+        ):
+            asyncio.run(run())
+
     def test_preview_remains_live_while_detection_is_busy(self):
         runtime = app.CameraRuntime(app.CameraProfile(
             id="camera", name="Kamera", rtsp_url="rtsp://camera/stream"
@@ -147,6 +203,69 @@ class CameraProfileTests(unittest.TestCase):
                 for thread in threads:
                     thread.join(timeout=3)
                     self.assertFalse(thread.is_alive())
+
+    def test_web_preview_draws_only_when_a_preview_is_due(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", rtsp_url="rtsp://camera/stream"
+        ))
+        runtime.state.targets = [{"id": 1, "x": 1, "y": 1, "w": 10, "h": 10}]
+
+        class FakeCapture:
+            count = 0
+
+            def isOpened(self):
+                return True
+
+            def read_with_timestamp(self):
+                self.count += 1
+                if self.count == 4:
+                    runtime.stop_event.set()
+                return True, np.zeros((24, 32, 3), dtype=np.uint8), 10.0 + self.count
+
+        runtime.capture = FakeCapture()
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "NATIVE_DESKTOP", False),
+            patch.object(app.director_runtime, "is_enabled", return_value=False),
+            patch("app.time.monotonic", return_value=10.0),
+            patch("app.cv2.rectangle", wraps=app.cv2.rectangle) as rectangle,
+        ):
+            runtime.capture_loop()
+        self.assertEqual(runtime.capture.count, 4)
+        self.assertEqual(rectangle.call_count, 1)
+        self.assertIsNotNone(runtime.frame)
+
+    def test_director_capture_keeps_latest_frame_without_resizing(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", rtsp_url="rtsp://camera/stream"
+        ))
+        frames = [np.full((24, 32, 3), value, dtype=np.uint8) for value in (1, 2, 3)]
+
+        class FakeCapture:
+            count = 0
+
+            def isOpened(self):
+                return True
+
+            def read_with_timestamp(self):
+                frame = frames[self.count]
+                self.count += 1
+                if self.count == len(frames):
+                    runtime.stop_event.set()
+                return True, frame, float(self.count)
+
+        runtime.capture = FakeCapture()
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "NATIVE_DESKTOP", True),
+            patch.object(app.director_runtime, "is_enabled", return_value=True),
+            patch("app.cv2.resize", wraps=app.cv2.resize) as resize,
+        ):
+            runtime.capture_loop()
+        frame, received_at = runtime.get_director_frame()
+        self.assertIs(frame, frames[-1])
+        self.assertEqual(received_at, 3.0)
+        resize.assert_not_called()
 
     def test_old_detection_is_discarded_after_camera_change(self):
         runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))

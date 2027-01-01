@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -192,6 +193,187 @@ class RemoteApiTests(unittest.TestCase):
             self.assertTrue(body["enabled"])
             self.assertEqual((body["vmix_host"], body["vmix_port"], body["switch_dwell_ms"]),
                              ("vmix.local", 8080, 750))
+
+    def test_slow_camera_follow_does_not_block_another_camera_status(self):
+        slow = app.CameraRuntime(app.CameraProfile(
+            id="slow", name="Slow", onvif_host="camera", lost_target_action="hold"
+        ))
+        fast = app.CameraRuntime(app.CameraProfile(id="fast", name="Fast"))
+        slow.update_state(
+            connected=True, targets=[{"id": 1, "x": 1, "y": 2, "w": 3, "h": 4}]
+        )
+        slow.selected_target_id = 1
+        entered = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+        result = []
+
+        def ptz_context():
+            entered.set()
+            release.wait(timeout=5)
+            return None, None, "profile"
+
+        slow.ptz_context = ptz_context
+        runtimes = {"slow": slow, "fast": fast}
+
+        def follow():
+            result.append(self.request(
+                "/v1/cameras/slow/follow", self.started["key"], "POST", {"enabled": True}
+            ))
+
+        def status():
+            try:
+                result.append(self.request("/v1/cameras/fast/status", self.started["key"]))
+            finally:
+                completed.set()
+
+        with patch.object(app, "get_camera_runtime", side_effect=runtimes.__getitem__):
+            follow_thread = threading.Thread(target=follow)
+            status_thread = threading.Thread(target=status)
+            try:
+                follow_thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                status_thread.start()
+                self.assertTrue(completed.wait(timeout=1.5), "slow camera blocked the API")
+            finally:
+                release.set()
+                follow_thread.join(timeout=3)
+                if status_thread.ident is not None:
+                    status_thread.join(timeout=3)
+            self.assertFalse(follow_thread.is_alive())
+            self.assertFalse(status_thread.is_alive())
+        self.assertEqual([status for status, _ in result].count(200), 2)
+
+    def test_slow_camera_settings_do_not_block_director_status(self):
+        entered = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+        result = []
+
+        def mutate(_transform):
+            entered.set()
+            release.wait(timeout=5)
+
+        def update():
+            result.append(self.request(
+                "/v1/cameras/cam/settings", self.started["key"], "PATCH", {"follow_speed": 0.6}
+            ))
+
+        def status():
+            try:
+                result.append(self.request("/v1/director", self.started["key"]))
+            finally:
+                completed.set()
+
+        with patch.object(app, "mutate_camera_profiles", side_effect=mutate):
+            update_thread = threading.Thread(target=update)
+            status_thread = threading.Thread(target=status)
+            try:
+                update_thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                status_thread.start()
+                self.assertTrue(completed.wait(timeout=1.5), "settings update blocked the API")
+            finally:
+                release.set()
+                update_thread.join(timeout=3)
+                if status_thread.ident is not None:
+                    status_thread.join(timeout=3)
+            self.assertFalse(update_thread.is_alive())
+            self.assertFalse(status_thread.is_alive())
+        self.assertEqual([status for status, _ in result].count(200), 2)
+
+    def test_follow_stop_waits_for_an_inflight_start_on_the_same_camera(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="cam", name="Kamera", onvif_host="camera", lost_target_action="hold"
+        ))
+        runtime.update_state(
+            connected=True, targets=[{"id": 1, "x": 1, "y": 2, "w": 3, "h": 4}]
+        )
+        runtime.selected_target_id = 1
+        entered = threading.Event()
+        release = threading.Event()
+        stopped = threading.Event()
+        result = []
+
+        def ptz_context():
+            entered.set()
+            release.wait(timeout=5)
+            return None, None, "profile"
+
+        runtime.ptz_context = ptz_context
+        runtime.perform_ptz = unittest.mock.Mock()
+
+        def follow(enabled):
+            try:
+                result.append(self.request(
+                    "/v1/cameras/cam/follow", self.started["key"], "POST", {"enabled": enabled}
+                ))
+            finally:
+                if not enabled:
+                    stopped.set()
+
+        with patch.object(app, "get_camera_runtime", return_value=runtime):
+            start_thread = threading.Thread(target=follow, args=(True,))
+            stop_thread = threading.Thread(target=follow, args=(False,))
+            try:
+                start_thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                stop_thread.start()
+                self.assertFalse(stopped.wait(timeout=0.1))
+                release.set()
+                start_thread.join(timeout=3)
+                stop_thread.join(timeout=3)
+            finally:
+                release.set()
+                start_thread.join(timeout=3)
+                if stop_thread.ident is not None:
+                    stop_thread.join(timeout=3)
+            self.assertFalse(start_thread.is_alive())
+            self.assertFalse(stop_thread.is_alive())
+        self.assertEqual([status for status, _ in result].count(200), 2)
+        self.assertFalse(runtime.state.follow_enabled)
+        runtime.perform_ptz.assert_called_once_with(stop=True)
+
+    def test_removed_camera_cannot_finish_an_inflight_follow_start(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="cam", name="Kamera", onvif_host="camera", lost_target_action="hold"
+        ))
+        runtime.update_state(
+            connected=True, targets=[{"id": 1, "x": 1, "y": 2, "w": 3, "h": 4}]
+        )
+        runtime.selected_target_id = 1
+        entered = threading.Event()
+        release = threading.Event()
+        result = []
+
+        def ptz_context():
+            entered.set()
+            release.wait(timeout=5)
+            return None, None, "profile"
+
+        runtime.ptz_context = ptz_context
+        runtime.perform_ptz = unittest.mock.Mock()
+        with patch.object(app, "get_camera_runtime", return_value=runtime):
+            start_thread = threading.Thread(target=lambda: result.append(self.request(
+                "/v1/cameras/cam/follow", self.started["key"], "POST", {"enabled": True}
+            )))
+            stop_thread = threading.Thread(target=runtime.stop)
+            try:
+                start_thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                stop_thread.start()
+                self.assertTrue(runtime.stop_event.wait(timeout=1))
+                release.set()
+            finally:
+                release.set()
+                start_thread.join(timeout=3)
+                if stop_thread.ident is not None:
+                    stop_thread.join(timeout=3)
+            self.assertFalse(start_thread.is_alive())
+            self.assertFalse(stop_thread.is_alive())
+        self.assertEqual(result[0][0], 409)
+        self.assertFalse(runtime.state.follow_enabled)
+        runtime.perform_ptz.assert_called_once_with(stop=True)
 
     def test_lock_stops_listener_before_clearing_vault(self):
         with patch.object(app, "remote_api_server", self.server), patch.object(

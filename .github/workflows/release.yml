@@ -120,6 +120,7 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DInstallerFilename=$installerName" windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+          python -c "from pathlib import Path; p = Path('dist'); exe = list(p.glob('PTZ-RTSP-Autofollow-Setup-Windows-x64*.exe')); slices = list(p.glob('PTZ-RTSP-Autofollow-Setup-Windows-x64*.bin')); assert len(exe) == 1 and slices, 'Windows installer or data slices missing'; assert all(f.stat().st_size < 2147483648 for f in exe + slices), 'Windows release asset exceeds GitHub size limit'"
       - name: Create macOS disk image
         if: runner.os == 'macOS'
         run: |
@@ -153,13 +154,55 @@ jobs:
           name: installer-${{ matrix.platform }}
           path: |
             dist/*.exe
+            dist/PTZ-RTSP-Autofollow-Setup-Windows-x64*.bin
             dist/*.dmg
             dist/*.AppImage
           if-no-files-found: error
 
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-windows-x64
+          path: installer
+      - name: Install and verify Windows package
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem installer -Filter "*.exe")
+          if ($setup.Count -ne 1) { throw "Expected one Windows setup executable" }
+          if (@(Get-ChildItem installer -Filter "*.bin").Count -lt 1) { throw "Windows data slices missing" }
+          $destination = Join-Path $env:RUNNER_TEMP "ptz-install-smoke"
+          $log = Join-Path $env:RUNNER_TEMP "ptz-install-smoke.log"
+          $arguments = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/NOICONS", "/DIR=`"$destination`"", "/LOG=`"$log`"")
+          $process = Start-Process -FilePath $setup[0].FullName -ArgumentList $arguments -PassThru
+          if (-not $process.WaitForExit(600000)) {
+            $process.Kill()
+            throw "Windows installer did not finish within 10 minutes"
+          }
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 100 }
+            throw "Windows installer failed with exit code $($process.ExitCode)"
+          }
+          $required = @(
+            "PTZ RTSP Autofollow.exe",
+            "_internal/native/ptz_yolo_filter.dll",
+            "_internal/cuda_worker/PTZ-CUDA-Worker.exe",
+            "_internal/ffmpeg/ffmpeg.exe",
+            "_internal/wsdl/ptz.wsdl"
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path (Join-Path $destination $item))) { throw "Installed file missing: $item" }
+          }
+          & (Join-Path $destination "_internal/cuda_worker/PTZ-CUDA-Worker.exe") --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, smoke-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -173,10 +216,54 @@ jobs:
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS
+          sha256sum --check SHA256SUMS
       - name: Publish GitHub release
+        id: release
         uses: softprops/action-gh-release@v2
         with:
           name: PTZ Autofollow ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
+          draft: true
           generate_release_notes: true
           files: release-assets/*
+          fail_on_unmatched_files: true
+      - name: Verify uploaded assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/release.json"
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          release = json.loads((Path(os.environ["RUNNER_TEMP"]) / "release.json").read_text())
+          assert release["draft"], "Release must remain a draft until all assets are verified"
+          assert release["tag_name"] == os.environ["GITHUB_REF_NAME"], "Unexpected release tag"
+          assert release["prerelease"] == ("-" in release["tag_name"]), "Incorrect prerelease status"
+          files = {path.name: path for path in Path("release-assets").iterdir() if path.is_file()}
+          assets = {asset["name"]: asset for asset in release["assets"]}
+          assert assets.keys() == files.keys(), "Uploaded assets do not match the built files"
+          assert any(name.endswith(".exe") for name in files), "Windows setup missing"
+          assert any(name.endswith(".bin") for name in files), "Windows data slices missing"
+          assert any(name.endswith(".dmg") for name in files), "macOS installer missing"
+          assert any(name.endswith(".AppImage") for name in files), "Linux installer missing"
+          expected = {}
+          for line in files["SHA256SUMS"].read_text().splitlines():
+              digest, name = line.split("  ", 1)
+              expected[name] = digest
+          expected["SHA256SUMS"] = hashlib.sha256(files["SHA256SUMS"].read_bytes()).hexdigest()
+          assert expected.keys() == files.keys(), "Checksum manifest does not match built files"
+          for name, path in files.items():
+              asset = assets[name]
+              assert asset["state"] == "uploaded" and asset["size"] == path.stat().st_size, name
+              digest = asset.get("digest")
+              if digest is None:
+                  print(f"Warning: GitHub did not provide a digest for {name}")
+              else:
+                  assert digest == f"sha256:{expected[name]}", f"Digest mismatch: {name}"
+          PY
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --silent

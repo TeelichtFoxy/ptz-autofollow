@@ -4,8 +4,9 @@ import ssl
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 from pydantic import ValidationError
 
@@ -57,6 +58,33 @@ class ModelCatalogTests(unittest.TestCase):
 
         self.assertEqual(full_body, [(0, 0, 29, 54)])
         self.assertEqual(upper_body, [(0, 4, 29, 31)])
+
+    def test_media_pipe_preprocessing_preserves_model_input(self):
+        rng = np.random.default_rng(42)
+        outputs = (
+            np.full((1, 2254, 1), -100, dtype=np.float32),
+            np.zeros((1, 2254, 12), dtype=np.float32),
+        )
+        net = Mock()
+        net.forward.return_value = outputs
+        for height, width in ((1080, 1920), (360, 240), (224, 224), (9, 17)):
+            with self.subTest(height=height, width=width):
+                frame = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+                ratio = min(224 / height, 224 / width)
+                resized_width = max(1, int(width * ratio))
+                resized_height = max(1, int(height * ratio))
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
+                resized = cv2.resize((rgb - 0.5) * 2, (resized_width, resized_height))
+                pad_height = 224 - resized_height
+                pad_width = 224 - resized_width
+                expected = cv2.copyMakeBorder(
+                    resized, pad_height // 2, pad_height - pad_height // 2,
+                    pad_width // 2, pad_width - pad_width // 2,
+                    cv2.BORDER_CONSTANT, value=(0, 0, 0),
+                ).transpose(2, 0, 1)[np.newaxis, ...]
+
+                self.assertEqual(app.detect_mediapipe_targets(frame, "full_body", net), [])
+                np.testing.assert_array_equal(net.setInput.call_args.args[0], expected)
 
     def test_person_model_configuration_is_allowlisted(self):
         self.assertEqual(

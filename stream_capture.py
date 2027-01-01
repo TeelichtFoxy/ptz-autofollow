@@ -121,12 +121,13 @@ def read_frame(stream):
     if width * height > MAX_FRAME_PIXELS:
         raise ValueError("Videoframe ist zu groß")
     size = width * height * 3
-    data = bytearray()
-    while len(data) < size:
-        chunk = stream.read(size - len(data))
-        if not chunk:
+    data = bytearray(size)
+    remaining = memoryview(data)
+    while remaining:
+        count = stream.readinto(remaining)
+        if not count:
             raise EOFError("Videostream unterbrochen")
-        data.extend(chunk)
+        remaining = remaining[count:]
     rgb = np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3))
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 

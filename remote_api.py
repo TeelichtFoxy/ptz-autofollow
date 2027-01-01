@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import logging
 import os
@@ -147,7 +148,7 @@ class RemoteApiServer:
                 backend.ensure_unique_vmix_inputs(result)
                 return result
 
-            backend.mutate_camera_profiles(update)
+            await asyncio.to_thread(backend.mutate_camera_profiles, update)
             return {"ok": True}
 
     def status(self):

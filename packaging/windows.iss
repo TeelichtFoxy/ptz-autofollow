@@ -24,6 +24,9 @@ OutputDir=..\dist
 OutputBaseFilename={#InstallerFilename}
 Compression=lzma2
 SolidCompression=yes
+DiskSpanning=yes
+DiskSliceSize=1500000000
+SlicesPerDisk=1
 WizardStyle=modern
 Uninstallable=yes
 

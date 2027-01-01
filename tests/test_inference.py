@@ -13,6 +13,7 @@ from unittest.mock import patch
 from unittest.mock import Mock
 
 from fastapi import HTTPException
+import cv2
 import numpy as np
 
 import app
@@ -22,6 +23,37 @@ from yolo_filter import YoloScoreFilter, load_native_filter
 
 
 class InferenceDeviceTests(unittest.TestCase):
+    def test_native_size_detection_skips_redundant_resize(self):
+        frame = np.random.default_rng(42).integers(
+            0, 256, (480, 640, 3), dtype=np.uint8
+        )
+        face_detector = SimpleNamespace(
+            setInputSize=Mock(),
+            detect=Mock(return_value=(None, np.array([[10, 20, 30, 40]], dtype=np.float32))),
+        )
+        net = SimpleNamespace(
+            setInput=Mock(),
+            forward=Mock(return_value=np.zeros((1, 84, 1), dtype=np.float32)),
+        )
+        detector = SimpleNamespace(
+            ensure_models=Mock(),
+            face_detector=face_detector,
+            person_net=net,
+            yolo_score_filter=SimpleNamespace(select=lambda _predictions: []),
+        )
+        with patch("app.cv2.resize", wraps=cv2.resize) as resize:
+            self.assertEqual(app._detect_targets(frame, "face", "yolo11n", detector), [
+                (10, 20, 30, 40)
+            ])
+            self.assertEqual(app._detect_targets(frame, "full_body", "yolo11n", detector), [])
+            resize.assert_not_called()
+        np.testing.assert_array_equal(face_detector.detect.call_args.args[0], frame)
+        padded = cv2.copyMakeBorder(
+            frame, 80, 80, 0, 0, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+        )
+        expected = cv2.dnn.blobFromImage(padded, 1 / 255.0, (640, 640), swapRB=True)
+        np.testing.assert_array_equal(net.setInput.call_args.args[0], expected)
+
     def test_source_app_uses_numpy_if_rust_library_is_missing(self):
         with patch.object(sys, "frozen", False, create=True), self.assertLogs(
             "uvicorn.error", level="INFO"

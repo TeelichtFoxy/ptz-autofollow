@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import functools
 import hashlib
 import json
 import logging
@@ -826,6 +827,29 @@ def ensure_unique_vmix_inputs(profiles):
             used[input_key] = f"{profile.name} · {label}"
 
 
+def worker_endpoint(function):
+    @functools.wraps(function)
+    async def run(*args, **kwargs):
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    return run
+
+
+def camera_control_endpoint(function):
+    @functools.wraps(function)
+    async def run(camera_id, *args, **kwargs):
+        def execute():
+            runtime = get_camera_runtime(camera_id)
+            with runtime.control_lock:
+                if runtime.stop_event.is_set() or get_camera_runtime(camera_id) is not runtime:
+                    raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
+                return function(camera_id, *args, **kwargs)
+
+        return await asyncio.to_thread(execute)
+
+    return run
+
+
 @app.get("/api/cameras")
 async def list_cameras():
     if not vault_unlocked:
@@ -874,14 +898,16 @@ async def list_cameras():
 
 
 @app.get("/api/director")
-async def get_director_status():
+@worker_endpoint
+def get_director_status():
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     return director_runtime.snapshot()
 
 
 @app.put("/api/director")
-async def update_director_settings(settings: DirectorSettings):
+@worker_endpoint
+def update_director_settings(settings: DirectorSettings):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     with vault_lock:
@@ -895,7 +921,8 @@ async def update_director_settings(settings: DirectorSettings):
 
 
 @app.post("/api/director/enabled")
-async def toggle_director(toggle: FollowToggle):
+@worker_endpoint
+def toggle_director(toggle: FollowToggle):
     with vault_lock:
         if not vault_unlocked:
             raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
@@ -908,7 +935,8 @@ async def toggle_director(toggle: FollowToggle):
 
 
 @app.get("/api/director/inputs")
-async def list_vmix_inputs():
+@worker_endpoint
+def list_vmix_inputs():
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     settings = director_runtime.get_settings()
@@ -956,7 +984,7 @@ async def create_camera(config: CameraProfileInput):
         ensure_unique_vmix_inputs(updated)
         return updated
 
-    mutate_camera_profiles(add_profile)
+    await asyncio.to_thread(mutate_camera_profiles, add_profile)
     return {"ok": True, "id": profile.id}
 
 
@@ -1020,7 +1048,7 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
         ensure_unique_vmix_inputs(result)
         return result
 
-    mutate_camera_profiles(update_profile)
+    await asyncio.to_thread(mutate_camera_profiles, update_profile)
     return {"ok": True}
 
 
@@ -1033,7 +1061,7 @@ async def delete_camera(camera_id: str):
             raise HTTPException(status_code=404, detail="Kamera nicht gefunden")
         return [profile for profile in profiles if profile.id != camera_id]
 
-    mutate_camera_profiles(delete_profile)
+    await asyncio.to_thread(mutate_camera_profiles, delete_profile)
     return {"ok": True}
 
 
@@ -1065,7 +1093,7 @@ async def delete_camera_credential(camera_id: str, request: CredentialRemoval):
             updated.onvif_password = ""
         return [updated if profile.id == camera_id else profile for profile in profiles]
 
-    mutate_camera_profiles(clear_credential)
+    await asyncio.to_thread(mutate_camera_profiles, clear_credential)
     return {"ok": True}
 
 
@@ -1077,7 +1105,8 @@ async def get_camera_status(camera_id: str):
 
 
 @app.post("/api/cameras/{camera_id}/target")
-async def select_camera_target(camera_id: str, selection: TargetSelection):
+@camera_control_endpoint
+def select_camera_target(camera_id: str, selection: TargetSelection):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
@@ -1160,12 +1189,13 @@ async def configure_camera_follow(camera_id: str, settings: CameraFollowSettings
         )
         return [updated if profile.id == camera_id else profile for profile in profiles]
 
-    mutate_camera_profiles(update_follow_settings)
+    await asyncio.to_thread(mutate_camera_profiles, update_follow_settings)
     return {"ok": True}
 
 
 @app.post("/api/cameras/{camera_id}/follow")
-async def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
+@camera_control_endpoint
+def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
@@ -1190,6 +1220,8 @@ async def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
                 runtime.ptz_context()
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ONVIF-Verbindung fehlgeschlagen: {exc}") from exc
+        if runtime.stop_event.is_set() or not vault_unlocked:
+            raise HTTPException(status_code=409, detail="Kamera wurde gestoppt")
         runtime.update_state(
             follow_enabled=True,
             follow_state="Folgt dem ausgewählten Ziel",
@@ -1206,7 +1238,8 @@ async def toggle_camera_follow(camera_id: str, toggle: FollowToggle):
 
 
 @app.post("/api/cameras/{camera_id}/ptz")
-async def move_camera_ptz(camera_id: str, command: PTZCommand):
+@camera_control_endpoint
+def move_camera_ptz(camera_id: str, command: PTZCommand):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
@@ -1222,7 +1255,8 @@ async def move_camera_ptz(camera_id: str, command: PTZCommand):
 
 
 @app.get("/api/cameras/{camera_id}/presets")
-async def list_camera_presets(camera_id: str):
+@camera_control_endpoint
+def list_camera_presets(camera_id: str):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     try:
@@ -1234,7 +1268,8 @@ async def list_camera_presets(camera_id: str):
 
 
 @app.post("/api/cameras/{camera_id}/presets/goto")
-async def goto_camera_preset(camera_id: str, request: PresetRequest):
+@camera_control_endpoint
+def goto_camera_preset(camera_id: str, request: PresetRequest):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
@@ -1248,7 +1283,8 @@ async def goto_camera_preset(camera_id: str, request: PresetRequest):
 
 
 @app.post("/api/cameras/{camera_id}/presets/save")
-async def save_camera_preset(camera_id: str, request: SavePresetRequest):
+@camera_control_endpoint
+def save_camera_preset(camera_id: str, request: SavePresetRequest):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     runtime = get_camera_runtime(camera_id)
@@ -1323,7 +1359,7 @@ async def list_models():
 async def get_inference_settings():
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
-    devices = available_inference_devices()
+    devices = await asyncio.to_thread(available_inference_devices)
     return {
         "devices": devices,
         "selected_device": inference_device,
@@ -1337,17 +1373,22 @@ async def get_inference_settings():
 async def update_inference_settings(settings: InferenceSettings):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
-    devices = available_inference_devices()
+    devices = await asyncio.to_thread(available_inference_devices)
     if not any(device["id"] == settings.device for device in devices):
         raise HTTPException(
             status_code=422,
             detail="Das ausgewählte Inferenzgerät ist auf diesem System nicht verfügbar",
         )
-    with vault_lock:
-        saved_settings = vault_data.copy()
-        saved_settings["inference_device"] = settings.device
-        saved = persist_vault_settings(saved_settings)
-        apply_vault_settings(saved)
+    def save():
+        with vault_lock:
+            if not vault_unlocked:
+                raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+            saved_settings = vault_data.copy()
+            saved_settings["inference_device"] = settings.device
+            saved = persist_vault_settings(saved_settings)
+            apply_vault_settings(saved)
+
+    await asyncio.to_thread(save)
     return await get_inference_settings()
 
 
@@ -1802,16 +1843,18 @@ def decode_mediapipe_outputs(outputs, width, height, ratio, pad_left, pad_top, m
     ):
         raise RuntimeError("MediaPipe-Modell liefert eine unerwartete Anzahl Anker")
 
-    box_deltas = box_output[0, :, :4]
     score_logits = np.asarray(score_output, dtype=np.float64)[0, :, 0]
     scores = 1 / (1 + np.exp(-np.clip(score_logits, -100, 100)))
+    candidates = np.flatnonzero(~(scores < 0.5))
+    box_deltas = box_output[0, candidates, :4]
+    anchors = MEDIAPIPE_ANCHORS[candidates]
     center_deltas = box_deltas[:, :2] / 224
     size_deltas = box_deltas[:, 2:4] / 224
     scale = max(width, height)
     pad_bias_x = int(pad_left / ratio)
     pad_bias_y = int(pad_top / ratio)
-    top_left = (center_deltas - size_deltas / 2 + MEDIAPIPE_ANCHORS) * scale
-    bottom_right = (center_deltas + size_deltas / 2 + MEDIAPIPE_ANCHORS) * scale
+    top_left = (center_deltas - size_deltas / 2 + anchors) * scale
+    bottom_right = (center_deltas + size_deltas / 2 + anchors) * scale
     top_left[:, 0] -= pad_bias_x
     top_left[:, 1] -= pad_bias_y
     bottom_right[:, 0] -= pad_bias_x
@@ -1819,9 +1862,7 @@ def decode_mediapipe_outputs(outputs, width, height, ratio, pad_left, pad_top, m
 
     boxes = []
     confidences = []
-    for index, confidence in enumerate(scores):
-        if confidence < 0.5:
-            continue
+    for index, confidence in enumerate(scores[candidates]):
         left = max(0, min(width, round(float(top_left[index, 0]))))
         top = max(0, min(height, round(float(top_left[index, 1]))))
         right = max(0, min(width, round(float(bottom_right[index, 0]))))
@@ -1848,9 +1889,12 @@ def detect_mediapipe_targets(frame, mode, person_net):
     ratio = min(224 / height, 224 / width)
     resized_height = max(1, int(height * ratio))
     resized_width = max(1, int(width * ratio))
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
-    normalized = (rgb - 0.5) * 2
+    normalized = frame.astype(np.float32)
+    normalized /= 255
+    normalized -= 0.5
+    normalized *= 2
     resized = cv2.resize(normalized, (resized_width, resized_height))
+    resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
     pad_height = 224 - resized_height
     pad_width = 224 - resized_width
     pad_top = pad_height // 2
@@ -1936,10 +1980,13 @@ def _detect_targets(frame, mode, selected_person_model_id, detector):
 
     if mode == "face":
         scale = min(1.0, 960 / max(width, height))
-        resized = cv2.resize(
-            frame,
-            (round(width * scale), round(height * scale)),
-            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+        resized = (
+            cv2.resize(
+                frame,
+                (round(width * scale), round(height * scale)),
+                interpolation=cv2.INTER_AREA,
+            )
+            if scale < 1 else frame
         )
         detector.face_detector.setInputSize((resized.shape[1], resized.shape[0]))
         _, faces = detector.face_detector.detect(resized)
@@ -1962,10 +2009,13 @@ def _detect_targets(frame, mode, selected_person_model_id, detector):
     scale = min(input_size / width, input_size / height)
     resized_width = round(width * scale)
     resized_height = round(height * scale)
-    resized = cv2.resize(
-        frame,
-        (resized_width, resized_height),
-        interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+    resized = (
+        frame if (resized_width, resized_height) == (width, height)
+        else cv2.resize(
+            frame,
+            (resized_width, resized_height),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+        )
     )
     pad_x = (input_size - resized_width) // 2
     pad_y = (input_size - resized_height) // 2
@@ -2325,6 +2375,7 @@ class CameraRuntime:
         self.track_lock = threading.Lock()
         self.selected_target_id = None
         self.follow_lock = threading.Lock()
+        self.control_lock = threading.RLock()
         self.motion_lock = threading.Lock()
         self.ptz_cache = None
         self.ptz_cache_key = None
@@ -2337,6 +2388,12 @@ class CameraRuntime:
             return self.profile.model_copy(deep=True)
 
     def update_profile(self, profile):
+        if self.get_profile() == profile:
+            return
+        with self.control_lock:
+            self._update_profile(profile)
+
+    def _update_profile(self, profile):
         old = self.get_profile()
         if old == profile:
             return
@@ -2435,6 +2492,13 @@ class CameraRuntime:
         self.invalidate_detection()
         self.detector.close()
         self.pose_detector.close()
+        with self.state_lock:
+            self.state.follow_enabled = False
+            self.state.follow_state = "Kamera entfernt oder Tresor gesperrt"
+        with self.control_lock:
+            self._finish_stop()
+
+    def _finish_stop(self):
         profile = self.get_profile()
         with self.state_lock:
             self.state.follow_enabled = False
@@ -2466,6 +2530,9 @@ class CameraRuntime:
         with self.detection_condition:
             self.detection_generation += 1
             self.pending_detection = None
+            with self.director_frame_lock:
+                self.director_frame = None
+                self.director_frame_at = 0.0
             self.detection_condition.notify_all()
 
     def snapshot(self):
@@ -2660,7 +2727,6 @@ class CameraRuntime:
     def capture_loop(self):
         reconnect_at = 0
         next_preview_at = 0
-        next_director_frame_at = 0
         while not self.stop_event.is_set():
             if not vault_unlocked:
                 time.sleep(0.25)
@@ -2723,25 +2789,8 @@ class CameraRuntime:
                     fps=current_capture.fps,
                     error="",
                 )
-            now = time.monotonic()
-            if director_runtime.is_enabled():
-                if now >= next_director_frame_at:
-                    height, width = frame.shape[:2]
-                    scale = min(1.0, 640 / max(width, height))
-                    director_frame = (
-                        cv2.resize(
-                            frame,
-                            (round(width * scale), round(height * scale)),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                        if scale < 1
-                        else frame.copy()
-                    )
-                    with self.director_frame_lock:
-                        self.director_frame = director_frame
-                        self.director_frame_at = now
-                    next_director_frame_at = now + PREVIEW_INTERVAL_SECONDS
-            elif self.director_frame is not None:
+            director_enabled = director_runtime.is_enabled()
+            if not director_enabled and self.director_frame is not None:
                 with self.director_frame_lock:
                     self.director_frame = None
                     self.director_frame_at = 0.0
@@ -2757,38 +2806,42 @@ class CameraRuntime:
                     and profile.tracking_mode == current_profile.tracking_mode
                     and profile.person_model_id == current_profile.person_model_id
                 ):
+                    if director_enabled:
+                        with self.director_frame_lock:
+                            self.director_frame = frame
+                            self.director_frame_at = frame_received_at
                     self.pending_detection = (
                         frame, frame_received_at, current_profile, self.detection_generation
                     )
                     self.detection_condition.notify()
 
-            with self.state_lock:
-                targets_to_draw = [target.copy() for target in self.state.targets]
-            with self.follow_lock:
-                selected = self.selected_target_id
-            mode_label = {
-                "full_body": "Ganzkörper",
-                "upper_body": "Oberkörper",
-                "face": "Kopf",
-            }[profile.tracking_mode]
-            if not NATIVE_DESKTOP:
-                frame = frame.copy()
-                for target in targets_to_draw:
-                    x, y, w, h = target["x"], target["y"], target["w"], target["h"]
-                    color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
-                    cv2.rectangle(frame, (x, y), (x + w, y + h), color, 3)
-                    cv2.putText(
-                        frame,
-                        f"{mode_label} #{target['id']}",
-                        (x, max(y - 8, 20)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        color,
-                        2,
-                        cv2.LINE_AA,
-                    )
             preview_at = time.monotonic()
             if preview_at >= next_preview_at:
+                with self.state_lock:
+                    targets_to_draw = [target.copy() for target in self.state.targets]
+                with self.follow_lock:
+                    selected = self.selected_target_id
+                if not NATIVE_DESKTOP:
+                    mode_label = {
+                        "full_body": "Ganzkörper",
+                        "upper_body": "Oberkörper",
+                        "face": "Kopf",
+                    }[profile.tracking_mode]
+                    frame = frame.copy()
+                    for target in targets_to_draw:
+                        x, y, w, h = target["x"], target["y"], target["w"], target["h"]
+                        color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
+                        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 3)
+                        cv2.putText(
+                            frame,
+                            f"{mode_label} #{target['id']}",
+                            (x, max(y - 8, 20)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7,
+                            color,
+                            2,
+                            cv2.LINE_AA,
+                        )
                 preview = frame
                 preview_scale = min(1.0, 960 / max(frame.shape[:2]))
                 if preview_scale < 1:
@@ -2886,6 +2939,8 @@ class CameraRuntime:
                     active = False
                 continue
             active = True
+            with self.detection_condition:
+                generation = self.detection_generation
             frame, frame_at = self.get_director_frame()
             if frame is None or time.monotonic() - frame_at > 0.75:
                 self.update_state(
@@ -2902,9 +2957,23 @@ class CameraRuntime:
                     head_pose_error="Keine Person erkannt",
                 )
                 continue
-            with self.detection_condition:
-                generation = self.detection_generation
             try:
+                height, width = frame.shape[:2]
+                scale = min(1.0, 640 / max(width, height))
+                if scale < 1:
+                    frame = cv2.resize(
+                        frame,
+                        (round(width * scale), round(height * scale)),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                with self.detection_condition:
+                    if (
+                        generation != self.detection_generation
+                        or self.stop_event.is_set()
+                        or not director_runtime.is_enabled()
+                        or time.monotonic() - frame_at > 0.75
+                    ):
+                        continue
                 score = detect_head_pose_score(frame, target_bounds, self.pose_detector)
             except Exception as exc:
                 LOGGER.exception(
@@ -3395,6 +3464,7 @@ class DirectorRuntime:
     def __init__(self):
         self.settings = DirectorSettings()
         self.settings_lock = threading.RLock()
+        self.cut_lock = threading.Lock()
         self.enabled_event = threading.Event()
         self.status = {
             "connected": False,
@@ -3417,31 +3487,41 @@ class DirectorRuntime:
     def configure(self, settings):
         settings = DirectorSettings.model_validate(settings)
         with self.settings_lock:
-            self.settings = settings
-            if settings.enabled:
-                self.enabled_event.set()
-            else:
-                self.enabled_event.clear()
-            if settings.enabled and (
-                self.thread is None or not self.thread.is_alive()
+            if settings == self.settings and (
+                not settings.enabled or (self.thread is not None and self.thread.is_alive())
             ):
-                self.stop_event.clear()
-                self.thread = threading.Thread(target=self.run, daemon=True)
-                self.thread.start()
-        if not settings.enabled:
-            with self.decision_lock:
-                self.decision.reset()
-            self.update_status(
-                connected=False,
-                error="Director aus",
-                active_input_title="",
-                active_mode="",
-                active_camera_name="",
-                candidate_camera_name="",
-                candidate_score=None,
-            )
-        else:
-            self.update_status(enabled=True, error="vMix wird verbunden …")
+                return
+        with self.cut_lock:
+            with self.settings_lock:
+                if settings == self.settings and (
+                    not settings.enabled or (self.thread is not None and self.thread.is_alive())
+                ):
+                    return
+                self.settings = settings.model_copy(deep=True)
+                if settings.enabled:
+                    self.enabled_event.set()
+                else:
+                    self.enabled_event.clear()
+                if settings.enabled and (
+                    self.thread is None or not self.thread.is_alive()
+                ):
+                    self.stop_event.clear()
+                    self.thread = threading.Thread(target=self.run, daemon=True)
+                    self.thread.start()
+            if not settings.enabled:
+                with self.decision_lock:
+                    self.decision.reset()
+                self.update_status(
+                    connected=False,
+                    error="Director aus",
+                    active_input_title="",
+                    active_mode="",
+                    active_camera_name="",
+                    candidate_camera_name="",
+                    candidate_score=None,
+                )
+            else:
+                self.update_status(enabled=True, error="vMix wird verbunden …")
 
     def is_enabled(self):
         return self.enabled_event.is_set() and vault_unlocked
@@ -3592,22 +3672,30 @@ class DirectorRuntime:
                 candidate_score=scores.get(candidate_id),
             )
             if decision is not None:
-                with self.settings_lock:
-                    if self.settings.enabled and vault_unlocked:
-                        try:
-                            cut_vmix_input(self.settings, decision.input_key)
-                        except RuntimeError as exc:
-                            self.update_status(error=str(exc))
-                        else:
-                            status = self.snapshot()
-                            self.update_status(
-                                last_switch_at=time.time(),
-                                last_switch_camera=names_by_id.get(
-                                    decision.camera_id,
-                                    decision.camera_id,
-                                ),
-                                switch_count=status["switch_count"] + 1,
-                            )
+                with self.cut_lock:
+                    with self.settings_lock:
+                        if (
+                            self.stop_event.is_set()
+                            or not self.settings.enabled
+                            or self.settings != settings
+                            or not vault_unlocked
+                        ):
+                            continue
+                        cut_settings = self.settings.model_copy(deep=True)
+                    try:
+                        cut_vmix_input(cut_settings, decision.input_key)
+                    except RuntimeError as exc:
+                        self.update_status(error=str(exc))
+                    else:
+                        status = self.snapshot()
+                        self.update_status(
+                            last_switch_at=time.time(),
+                            last_switch_camera=names_by_id.get(
+                                decision.camera_id,
+                                decision.camera_id,
+                            ),
+                            switch_count=status["switch_count"] + 1,
+                        )
             self.stop_event.wait(0.1)
 
 
