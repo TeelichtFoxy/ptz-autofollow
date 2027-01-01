@@ -1889,12 +1889,11 @@ def detect_mediapipe_targets(frame, mode, person_net):
     ratio = min(224 / height, 224 / width)
     resized_height = max(1, int(height * ratio))
     resized_width = max(1, int(width * ratio))
-    normalized = frame.astype(np.float32)
+    normalized = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32)
     normalized /= 255
     normalized -= 0.5
     normalized *= 2
     resized = cv2.resize(normalized, (resized_width, resized_height))
-    resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
     pad_height = 224 - resized_height
     pad_width = 224 - resized_width
     pad_top = pad_height // 2
