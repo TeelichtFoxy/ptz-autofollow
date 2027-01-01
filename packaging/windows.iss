@@ -2,11 +2,18 @@
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
+#ifndef AppFileVersion
+  #define AppFileVersion AppVersion
+#endif
+#ifndef InstallerFilename
+  #define InstallerFilename "PTZ-RTSP-Autofollow-Setup-Windows-x64"
+#endif
 
 [Setup]
 AppId={{D39D75B3-CF91-4E33-A7F8-E45C0482B4D7}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppFileVersion}
 AppPublisher=TeelichtFoxy
 DefaultDirName={localappdata}\Programs\PTZ RTSP Autofollow
 DefaultGroupName={#AppName}
@@ -14,7 +21,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..\dist
-OutputBaseFilename=PTZ-RTSP-Autofollow-Setup-Windows-x64
+OutputBaseFilename={#InstallerFilename}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

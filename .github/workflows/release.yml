@@ -70,12 +70,29 @@ jobs:
         run: python -m unittest discover -s tests -v
         env:
           PTZ_FFMPEG_TEST_BUNDLE: build/ffmpeg-bundle
+      - name: Build isolated CUDA worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m venv build/cuda-env
+          build/cuda-env/Scripts/python -m pip install -r requirements-cuda.txt
+          build/cuda-env/Scripts/python -m PyInstaller --clean --noconfirm cuda_worker.spec
+          & ./dist/PTZ-CUDA-Worker/PTZ-CUDA-Worker.exe --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import onnxruntime as ort; assert 'DmlExecutionProvider' in ort.get_available_providers()"
       - name: Build application
         run: python -m PyInstaller --clean --noconfirm ptz_autofollow.spec
+      - name: Verify bundled CUDA worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "./dist/PTZ RTSP Autofollow/_internal/cuda_worker/PTZ-CUDA-Worker.exe" --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from pathlib import Path; p = Path('dist/PTZ RTSP Autofollow/_internal/cuda_worker/_internal'); required = [p/'onnxruntime/capi/onnxruntime_providers_cuda.dll', p/'cuda_dlls/cudart64_12.dll', p/'cuda_dlls/cublas64_12.dll', p/'cuda_dlls/cudnn64_9.dll']; missing = [str(x) for x in required if not x.is_file()]; assert not missing, 'missing CUDA files: ' + ', '.join(missing)"
       - name: Verify macOS bundle version
         if: runner.os == 'macOS'
         run: |
-          python -c "import os, plistlib; from pathlib import Path; info = plistlib.loads(Path('dist/PTZ RTSP Autofollow.app/Contents/Info.plist').read_bytes()); assert info['CFBundleShortVersionString'] == os.environ['APP_VERSION'].removeprefix('v')"
+          python -c "import os, plistlib; from pathlib import Path; info = plistlib.loads(Path('dist/PTZ RTSP Autofollow.app/Contents/Info.plist').read_bytes()); version = os.environ['APP_VERSION'].removeprefix('v').split('-', 1)[0]; assert info['CFBundleShortVersionString'] == version and info['CFBundleVersion'] == version"
       - name: Verify ONVIF WSDL bundle
         run: |
           python -c "import sys; from pathlib import Path; root = Path('dist/PTZ RTSP Autofollow.app/Contents/Resources') if sys.platform == 'darwin' else Path('dist/PTZ RTSP Autofollow/_internal'); missing = [name for name in ('devicemgmt.wsdl', 'ptz.wsdl') if not (root / 'wsdl' / name).is_file()]; assert not missing, 'missing ONVIF WSDL files: ' + ', '.join(missing)"
@@ -88,8 +105,12 @@ jobs:
         run: |
           choco install innosetup --yes --no-progress
           $version = "$env:APP_VERSION" -replace '^v', ''
+          $fileVersion = $version.Split('-')[0]
+          $installerName = "PTZ-RTSP-Autofollow-Setup-Windows-x64"
+          if ($version.Contains('-')) { $installerName += "-$version" }
           Push-Location packaging
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" windows.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DInstallerFilename=$installerName" windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
       - name: Create macOS disk image
         if: runner.os == 'macOS'
@@ -148,5 +169,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: PTZ Autofollow ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: release-assets/*

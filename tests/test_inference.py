@@ -1,16 +1,250 @@
 import asyncio
+import io
+import pickle
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from unittest.mock import Mock
 
 from fastapi import HTTPException
 import numpy as np
 
 import app
+import cuda_worker
+from cuda_inference import CudaWorkerNet
 
 
 class InferenceDeviceTests(unittest.TestCase):
+    def test_cuda_request_timeout_also_bounds_a_blocked_write(self):
+        popen = subprocess.Popen
+        program = (
+            "import os, pickle, socket, struct, sys, time; "
+            "port = int(sys.argv[sys.argv.index('--ipc-port') + 1]); "
+            "s = socket.create_connection(('127.0.0.1', port)); "
+            "s.sendall(bytes.fromhex(os.environ['PTZ_CUDA_IPC_TOKEN'])); "
+            "data = pickle.dumps({'outputs': ['predictions']}); "
+            "s.sendall(struct.pack('!Q', len(data)) + data); time.sleep(30)"
+        )
+
+        def start_worker(args, **kwargs):
+            return popen([sys.executable, "-u", "-c", program, *args[1:]], **kwargs)
+
+        finished = threading.Event()
+        errors = []
+        with patch("cuda_inference.subprocess.Popen", side_effect=start_worker):
+            net = CudaWorkerNet("worker", "model.onnx", 0)
+            thread = None
+            try:
+                net.getUnconnectedOutLayersNames()
+                net.setInput(np.ones((1, 3, 640, 640), dtype=np.float32))
+
+                def forward():
+                    try:
+                        net.forward()
+                    except RuntimeError as exc:
+                        errors.append(str(exc))
+                    finally:
+                        finished.set()
+
+                with patch("cuda_inference.CUDA_REQUEST_TIMEOUT_SECONDS", 0.2):
+                    thread = threading.Thread(target=forward, daemon=True)
+                    thread.start()
+                    self.assertTrue(finished.wait(timeout=2), "write did not time out")
+                    self.assertTrue(errors)
+                    self.assertTrue(net.closed.is_set())
+                    self.assertIsNotNone(net.process.poll())
+            finally:
+                net.close()
+                if thread is not None:
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_closing_cuda_worker_interrupts_a_pending_response(self):
+        popen = subprocess.Popen
+        program = (
+            "import os, pickle, socket, struct, sys, time; "
+            "port = int(sys.argv[sys.argv.index('--ipc-port') + 1]); "
+            "s = socket.create_connection(('127.0.0.1', port)); "
+            "s.sendall(bytes.fromhex(os.environ['PTZ_CUDA_IPC_TOKEN'])); "
+            "data = pickle.dumps({'outputs': ['predictions']}); "
+            "s.sendall(struct.pack('!Q', len(data)) + data); "
+            "s.recv(1024); time.sleep(30)"
+        )
+
+        def start_worker(args, **kwargs):
+            return popen([sys.executable, "-u", "-c", program, *args[1:]], **kwargs)
+
+        errors = []
+        with patch("cuda_inference.subprocess.Popen", side_effect=start_worker):
+            net = CudaWorkerNet("worker", "model.onnx", 0)
+            thread = None
+            try:
+                net.getUnconnectedOutLayersNames()
+                net.setInput(np.ones((1, 3), dtype=np.float32))
+                receiving = threading.Event()
+                receive = net._receive
+
+                def notify_receive(deadline):
+                    receiving.set()
+                    return receive(deadline)
+
+                def forward():
+                    try:
+                        net.forward()
+                    except RuntimeError as exc:
+                        errors.append(str(exc))
+
+                with patch.object(net, "_receive", side_effect=notify_receive):
+                    thread = threading.Thread(target=forward, daemon=True)
+                    thread.start()
+                    self.assertTrue(receiving.wait(timeout=2))
+                    net.close()
+                    thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+                    self.assertTrue(errors)
+            finally:
+                net.close()
+                if thread is not None:
+                    thread.join(timeout=2)
+
+    def test_cuda_worker_protocol_reports_predictions_and_rejects_cpu_fallback(self):
+        requests = io.BytesIO()
+        pickle.dump({"input": np.ones((1, 3), dtype=np.float32), "outputs": None}, requests)
+        requests.seek(0)
+        responses = io.BytesIO()
+        session = Mock()
+        session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        session.get_inputs.return_value = [SimpleNamespace(name="images")]
+        session.get_outputs.return_value = [SimpleNamespace(name="predictions")]
+        session.run.return_value = [np.array([42], dtype=np.float32)]
+        fake_ort = SimpleNamespace(InferenceSession=Mock(return_value=session))
+        with (
+            patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+            patch.object(sys, "argv", ["worker", "--model", "model.onnx", "--device", "0"]),
+            patch.object(sys, "stdin", SimpleNamespace(buffer=requests)),
+            patch.object(sys, "stdout", SimpleNamespace(buffer=responses)),
+        ):
+            self.assertEqual(cuda_worker.main(), 0)
+        responses.seek(0)
+        self.assertEqual(pickle.load(responses), {"outputs": ["predictions"]})
+        np.testing.assert_array_equal(pickle.load(responses)["outputs"][0], [42])
+
+        session.get_providers.return_value = ["CPUExecutionProvider"]
+        responses = io.BytesIO()
+        with (
+            patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+            patch.object(sys, "argv", ["worker", "--model", "model.onnx", "--device", "0"]),
+            patch.object(sys, "stdout", SimpleNamespace(buffer=responses)),
+        ):
+            self.assertEqual(cuda_worker.main(), 1)
+        responses.seek(0)
+        self.assertIn("CUDAExecutionProvider", pickle.load(responses)["error"])
+
+    def test_windows_lists_directml_and_detected_cuda_gpu_together(self):
+        result = Mock(returncode=0, stdout="0, NVIDIA GeForce RTX 3060\n")
+        with (
+            patch("app.ort.get_available_providers", return_value=["DmlExecutionProvider"]),
+            patch("app.cuda_worker_path", return_value=Path("PTZ-CUDA-Worker.exe")),
+            patch("app.subprocess.run", return_value=result),
+        ):
+            devices = app.available_inference_devices()
+        self.assertEqual(
+            {device["id"] for device in devices}, {"cpu", "directml:0", "cuda:0"}
+        )
+        self.assertIn("RTX 3060", next(device["name"] for device in devices if device["id"] == "cuda:0"))
+
+    def test_cuda_worker_runs_inference_and_reports_provider_errors(self):
+        popen = subprocess.Popen
+        program = """
+import sys, types
+import cuda_worker
+class Session:
+    def __init__(self, *args, **kwargs): pass
+    def get_providers(self): return ['CUDAExecutionProvider']
+    def get_inputs(self): return [types.SimpleNamespace(name='images')]
+    def get_outputs(self): return [types.SimpleNamespace(name='predictions')]
+    def run(self, names, inputs): return [inputs['images']]
+sys.modules['onnxruntime'] = types.SimpleNamespace(InferenceSession=Session)
+sys.exit(cuda_worker.main())
+"""
+
+        def start_worker(args, **kwargs):
+            return popen([sys.executable, "-u", "-c", program, *args[1:]], **kwargs)
+
+        with patch("cuda_inference.subprocess.Popen", side_effect=start_worker):
+            net = CudaWorkerNet("worker.exe", "model.onnx", 0)
+            try:
+                net.setInput(np.ones((1, 3), dtype=np.float32))
+                self.assertEqual(net.getUnconnectedOutLayersNames(), ["predictions"])
+                np.testing.assert_array_equal(net.forward(), np.ones((1, 3), dtype=np.float32))
+            finally:
+                net.close()
+
+        error_program = program.replace(
+            "return ['CUDAExecutionProvider']", "return ['CPUExecutionProvider']"
+        )
+
+        def start_failing_worker(args, **kwargs):
+            return popen([sys.executable, "-u", "-c", error_program, *args[1:]], **kwargs)
+
+        with patch("cuda_inference.subprocess.Popen", side_effect=start_failing_worker):
+            net = CudaWorkerNet("worker.exe", "model.onnx", 0)
+            with self.assertRaisesRegex(RuntimeError, "CUDAExecutionProvider"):
+                net.getUnconnectedOutLayersNames()
+            net.close()
+
+    def test_separate_detectors_do_not_wait_for_another_camera_or_director(self):
+        first_detector = app.Detector()
+        second_detector = app.Detector()
+        pose_detector = app.Detector()
+        started = threading.Event()
+        unblock = threading.Event()
+        finished = threading.Event()
+
+        def fake_detection(_frame, _mode, _model, detector):
+            if detector is first_detector:
+                started.set()
+                unblock.wait(timeout=3)
+            else:
+                finished.set()
+            return []
+
+        class FakeFace:
+            def setInputSize(self, _size):
+                pass
+
+            def detect(self, _frame):
+                return None, None
+
+        frame = np.zeros((24, 32, 3), dtype=np.uint8)
+        first = threading.Thread(
+            target=app.detect_targets, args=(frame, "full_body", "yolo11n", first_detector)
+        )
+        second = threading.Thread(
+            target=app.detect_targets, args=(frame, "full_body", "yolo11n", second_detector)
+        )
+        with (
+            patch("app._detect_targets", side_effect=fake_detection),
+            patch("app.create_face_detector", return_value=FakeFace()),
+        ):
+            try:
+                first.start()
+                self.assertTrue(started.wait(timeout=2))
+                second.start()
+                self.assertTrue(finished.wait(timeout=2))
+                self.assertEqual(app.detect_head_pose_score(frame, detector=pose_detector), 0.0)
+            finally:
+                unblock.set()
+                first.join(timeout=3)
+                second.join(timeout=3)
+                self.assertFalse(first.is_alive())
+                self.assertFalse(second.is_alive())
+
     def test_onnx_adapter_preserves_opencv_single_and_named_output_shapes(self):
         output = np.zeros((1, 84, 8400), dtype=np.float32)
 

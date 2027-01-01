@@ -1,7 +1,10 @@
+import threading
+import time
 import unittest
 import urllib.parse
 from unittest.mock import patch
 
+import numpy as np
 from pydantic import ValidationError
 
 import app
@@ -28,6 +31,72 @@ class DirectorTests(unittest.TestCase):
             vmix_fullscreen_input="full-second",
             vmix_presentation_input="present-second",
         )
+
+    def test_slow_camera_head_pose_does_not_block_another_camera(self):
+        slow = app.CameraRuntime(self.first)
+        fast = app.CameraRuntime(self.second)
+        started = threading.Event()
+        unblock = threading.Event()
+        frame = np.zeros((24, 32, 3), dtype=np.uint8)
+        for runtime in (slow, fast):
+            runtime.director_frame = frame
+            runtime.director_frame_at = time.monotonic()
+            runtime.state.connected = True
+            runtime.state.width = 32
+            runtime.state.height = 24
+            runtime.state.targets = [{"id": 1, "x": 1, "y": 1, "w": 20, "h": 20}]
+
+        def fake_pose(_frame, _bounds, detector):
+            if detector is slow.pose_detector:
+                started.set()
+                unblock.wait(timeout=3)
+            return 0.9
+
+        threads = [
+            threading.Thread(target=runtime.head_pose_loop, daemon=True)
+            for runtime in (slow, fast)
+        ]
+        with (
+            patch.object(app.director_runtime, "is_enabled", return_value=True),
+            patch("app.detect_head_pose_score", side_effect=fake_pose),
+        ):
+            try:
+                for thread in threads:
+                    thread.start()
+                self.assertTrue(started.wait(timeout=2))
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and fast.state.head_pose_score != 0.9:
+                    time.sleep(0.01)
+                self.assertEqual(fast.state.head_pose_score, 0.9)
+                self.assertEqual(slow.state.head_pose_score, 0.0)
+            finally:
+                slow.stop_event.set()
+                fast.stop_event.set()
+                unblock.set()
+                for thread in threads:
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_camera_director_status_does_not_wait_for_director_network_lock(self):
+        director = app.DirectorRuntime()
+        director.settings.enabled = True
+        director.enabled_event.set()
+        with patch.object(app, "vault_unlocked", True):
+            result = []
+            thread = threading.Thread(target=lambda: result.append(director.is_enabled()))
+            with director.settings_lock:
+                thread.start()
+                thread.join(timeout=0.5)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [True])
+
+    def test_director_enabled_status_tracks_configuration(self):
+        director = app.DirectorRuntime()
+        with patch("app.threading.Thread"), patch.object(app, "vault_unlocked", True):
+            director.configure(DirectorSettings(enabled=True))
+            self.assertTrue(director.is_enabled())
+            director.configure(DirectorSettings(enabled=False))
+            self.assertFalse(director.is_enabled())
 
     def test_switch_dwell_is_configurable_down_to_50ms(self):
         settings = DirectorSettings(switch_dwell_ms=50)

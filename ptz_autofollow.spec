@@ -8,7 +8,7 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 
 project_root = Path(SPECPATH)
-app_version = os.environ.get("APP_VERSION", "0.0.0").removeprefix("v")
+app_version = os.environ.get("APP_VERSION", "0.0.0").removeprefix("v").split("-", 1)[0]
 ffmpeg_bundle = Path(
     os.environ.get("PTZ_FFMPEG_BUNDLE_DIR", project_root / "build" / "ffmpeg-bundle")
 )
@@ -22,6 +22,14 @@ certifi_datas = collect_data_files("certifi")
 onnxruntime_datas, onnxruntime_binaries, onnxruntime_hiddenimports = collect_all(
     "onnxruntime"
 )
+cuda_worker_datas = []
+if sys.platform == "win32":
+    cuda_worker_bundle = Path(
+        os.environ.get("PTZ_CUDA_WORKER_BUNDLE_DIR", project_root / "dist" / "PTZ-CUDA-Worker")
+    )
+    if not (cuda_worker_bundle / "PTZ-CUDA-Worker.exe").is_file():
+        raise RuntimeError("CUDA-Worker fehlt; zuerst cuda_worker.spec bauen")
+    cuda_worker_datas.append((str(cuda_worker_bundle), "cuda_worker"))
 
 analysis = Analysis(
     [str(project_root / "desktop_launcher.py")],
@@ -32,6 +40,7 @@ analysis = Analysis(
         (str(ffmpeg_bundle), "ffmpeg"),
         *certifi_datas,
         *onnxruntime_datas,
+        *cuda_worker_datas,
         *onvif_datas,
         *wsdl_datas,
         *uvicorn_datas,

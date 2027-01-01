@@ -37,6 +37,7 @@ from director import (
     face_frontalness,
     fetch_vmix_status,
 )
+from cuda_inference import CudaWorkerNet, cuda_worker_path
 from remote_api import RemoteApiServer
 from stream_capture import FFmpegStreamCapture, ffmpeg_path
 
@@ -444,13 +445,8 @@ vault_data = VaultSettings(
     onvif_username=ONVIF_USERNAME,
     onvif_password=ONVIF_PASSWORD,
 ).model_dump()
-person_net = None
-person_net_id = None
-person_net_device = None
-face_detector = None
-face_detector_device = None
 inference_device = "cpu"
-model_lock = threading.Lock()
+model_locks = {model_id: threading.Lock() for model_id in MODEL_CATALOG}
 ptz_cache = None
 ptz_cache_key = None
 ptz_cache_lock = threading.Lock()
@@ -459,9 +455,9 @@ motion_lock = threading.Lock()
 capture = None
 capture_lock = threading.Lock()
 stop_capture = threading.Event()
-inference_lock = threading.Lock()
 camera_runtimes = {}
 camera_runtimes_lock = threading.RLock()
+camera_runtimes_sync_lock = threading.RLock()
 
 
 def update_state(**changes):
@@ -1346,12 +1342,11 @@ async def update_inference_settings(settings: InferenceSettings):
             status_code=422,
             detail="Das ausgewählte Inferenzgerät ist auf diesem System nicht verfügbar",
         )
-    with inference_lock:
-        with vault_lock:
-            saved_settings = vault_data.copy()
-            saved_settings["inference_device"] = settings.device
-            saved = persist_vault_settings(saved_settings)
-            apply_vault_settings(saved)
+    with vault_lock:
+        saved_settings = vault_data.copy()
+        saved_settings["inference_device"] = settings.device
+        saved = persist_vault_settings(saved_settings)
+        apply_vault_settings(saved)
     return await get_inference_settings()
 
 
@@ -1363,8 +1358,7 @@ async def download_model(model_id: str):
         raise HTTPException(status_code=404, detail="Modell ist nicht im geprüften Katalog")
 
     def download():
-        with model_lock:
-            return load_model_file(model_id)
+        return load_model_file(model_id)
 
     try:
         path = await asyncio.to_thread(download)
@@ -1494,6 +1488,11 @@ def model_is_installed(model_id):
 
 
 def load_model_file(model_id):
+    with model_locks[model_id]:
+        return _load_model_file(model_id)
+
+
+def _load_model_file(model_id):
     model = MODEL_CATALOG[model_id]
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     model_path = model_file_path(model_id)
@@ -1553,7 +1552,7 @@ def available_inference_devices():
                 {"id": "coreml:auto", "name": "Core ML · automatisch"},
             ]
         )
-    if "CUDAExecutionProvider" in providers:
+    if "CUDAExecutionProvider" in providers or cuda_worker_path(resource_path):
         names = []
         try:
             result = subprocess.run(
@@ -1562,12 +1561,13 @@ def available_inference_devices():
                 check=False,
                 text=True,
                 timeout=2,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if result.returncode == 0:
                 names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         except (OSError, subprocess.TimeoutExpired):
             pass
-        if not names:
+        if not names and "CUDAExecutionProvider" in providers:
             names = ["0,NVIDIA GPU"]
         for fallback_index, entry in enumerate(names):
             index_text, _, name = entry.partition(",")
@@ -1674,67 +1674,101 @@ class OnnxRuntimeNet:
         return self.output_names
 
 
-def ensure_face_detector():
-    global face_detector, face_detector_device
-    with model_lock:
-        if face_detector is None:
-            face_detector = create_face_detector()
-            face_detector_device = "cpu"
-        return face_detector
+class Detector:
+    def __init__(self):
+        self.person_net = None
+        self.person_model_id = None
+        self.person_device = None
+        self.face_detector = None
+        self.lock = threading.Lock()
+        self.resource_lock = threading.Lock()
+        self.closed = threading.Event()
 
-
-def detect_head_pose_score(frame, target_bounds=None):
-    with inference_lock:
-        detector = ensure_face_detector()
-        height, width = frame.shape[:2]
-        detector.setInputSize((width, height))
-        _, faces = detector.detect(frame)
-        if faces is None:
-            return 0.0
-        scores = []
-        for face in faces:
-            if target_bounds is not None:
-                center_x = (float(face[0]) + float(face[2]) / 2) / width
-                center_y = (float(face[1]) + float(face[3]) / 2) / height
-                target_x, target_y, target_width, target_height = target_bounds
-                padding_x = target_width * 0.1
-                padding_y = target_height * 0.1
-                if not (
-                    target_x - padding_x <= center_x <= target_x + target_width + padding_x
-                    and target_y - padding_y <= center_y <= target_y + target_height + padding_y
-                ):
-                    continue
-            frontal = face_frontalness(face)
-            face_size = min(float(face[2]), float(face[3]))
-            size_factor = min(1.0, face_size / 100)
-            scores.append(frontal * (0.75 + 0.25 * size_factor))
-        return max(scores, default=0.0)
-
-
-def ensure_detector_models(mode, selected_person_model_id):
-    global person_net, person_net_id, person_net_device
-    global face_detector, face_detector_device
-    with model_lock:
+    def ensure_models(self, mode, selected_person_model_id):
+        if self.closed.is_set():
+            raise RuntimeError("Die Kameraerkennung wurde beendet")
+        device = inference_device
         if mode in ("full_body", "upper_body") and (
-            person_net is None
-            or person_net_id != selected_person_model_id
-            or person_net_device != inference_device
+            self.person_net is None
+            or self.person_model_id != selected_person_model_id
+            or self.person_device != device
         ):
-            ensure_inference_device_available(inference_device)
+            ensure_inference_device_available(device)
             model = MODEL_CATALOG.get(selected_person_model_id)
             if model is None or model["target"] != "person":
                 raise ValueError(f"Unbekanntes Personenmodell: {selected_person_model_id}")
-            update_state(detection_error=f"{model['name']} wird geladen …")
             model_path = load_model_file(selected_person_model_id)
-            loaded_net = OnnxRuntimeNet(model_path, inference_device)
-            person_net = loaded_net
-            person_net_id = selected_person_model_id
-            person_net_device = inference_device
-        if mode == "face" and face_detector is None:
-            update_state(detection_error="Gesichtsmodell wird geladen …")
-            face_detector = create_face_detector()
-            face_detector_device = "cpu"
-        update_state(detection_error="")
+            worker = cuda_worker_path(resource_path) if device.startswith("cuda:") else None
+            if worker and "CUDAExecutionProvider" not in ort.get_available_providers():
+                loaded_net = CudaWorkerNet(worker, model_path, int(device.partition(":")[2]))
+            else:
+                loaded_net = OnnxRuntimeNet(model_path, device)
+            with self.resource_lock:
+                stopped = self.closed.is_set()
+                previous_net = self.person_net
+                if not stopped:
+                    self.person_net = loaded_net
+                    self.person_model_id = selected_person_model_id
+                    self.person_device = device
+            if stopped:
+                if isinstance(loaded_net, CudaWorkerNet):
+                    loaded_net.close()
+                raise RuntimeError("Die Kameraerkennung wurde beendet")
+            if isinstance(previous_net, CudaWorkerNet):
+                previous_net.close()
+        if mode == "face":
+            if self.person_net is not None:
+                self.reset_person_model()
+            if self.face_detector is None:
+                self.face_detector = create_face_detector()
+
+    def close(self):
+        with self.resource_lock:
+            self.closed.set()
+            net = self.person_net
+        if isinstance(net, CudaWorkerNet):
+            net.close()
+
+    def reset_person_model(self):
+        with self.resource_lock:
+            net = self.person_net
+            self.person_net = None
+            self.person_model_id = None
+            self.person_device = None
+        if isinstance(net, CudaWorkerNet):
+            net.close()
+
+
+legacy_detector = Detector()
+
+
+def detect_head_pose_score(frame, target_bounds=None, detector=None):
+    detector = detector or legacy_detector
+    with detector.lock:
+        detector.ensure_models("face", None)
+        height, width = frame.shape[:2]
+        detector.face_detector.setInputSize((width, height))
+        _, faces = detector.face_detector.detect(frame)
+    if faces is None:
+        return 0.0
+    scores = []
+    for face in faces:
+        if target_bounds is not None:
+            center_x = (float(face[0]) + float(face[2]) / 2) / width
+            center_y = (float(face[1]) + float(face[3]) / 2) / height
+            target_x, target_y, target_width, target_height = target_bounds
+            padding_x = target_width * 0.1
+            padding_y = target_height * 0.1
+            if not (
+                target_x - padding_x <= center_x <= target_x + target_width + padding_x
+                and target_y - padding_y <= center_y <= target_y + target_height + padding_y
+            ):
+                continue
+        frontal = face_frontalness(face)
+        face_size = min(float(face[2]), float(face[3]))
+        size_factor = min(1.0, face_size / 100)
+        scores.append(frontal * (0.75 + 0.25 * size_factor))
+    return max(scores, default=0.0)
 
 
 def generate_mediapipe_anchors():
@@ -1807,7 +1841,7 @@ def decode_mediapipe_outputs(outputs, width, height, ratio, pad_left, pad_top, m
     return results
 
 
-def detect_mediapipe_targets(frame, mode):
+def detect_mediapipe_targets(frame, mode, person_net):
     height, width = frame.shape[:2]
     ratio = min(224 / height, 224 / width)
     resized_height = max(1, int(height * ratio))
@@ -1887,14 +1921,15 @@ def create_rtsp_capture(url):
         return cv2.VideoCapture(url)
 
 
-def detect_targets(frame, mode, selected_person_model_id=None):
-    with inference_lock:
-        return _detect_targets(frame, mode, selected_person_model_id)
+def detect_targets(frame, mode, selected_person_model_id=None, detector=None):
+    detector = detector or legacy_detector
+    with detector.lock:
+        return _detect_targets(frame, mode, selected_person_model_id, detector)
 
 
-def _detect_targets(frame, mode, selected_person_model_id=None):
+def _detect_targets(frame, mode, selected_person_model_id, detector):
     selected_person_model_id = selected_person_model_id or person_model_id
-    ensure_detector_models(mode, selected_person_model_id)
+    detector.ensure_models(mode, selected_person_model_id)
     height, width = frame.shape[:2]
 
     if mode == "face":
@@ -1904,8 +1939,8 @@ def _detect_targets(frame, mode, selected_person_model_id=None):
             (round(width * scale), round(height * scale)),
             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
         )
-        face_detector.setInputSize((resized.shape[1], resized.shape[0]))
-        _, faces = face_detector.detect(resized)
+        detector.face_detector.setInputSize((resized.shape[1], resized.shape[0]))
+        _, faces = detector.face_detector.detect(resized)
         if faces is None:
             return []
         return [
@@ -1919,7 +1954,7 @@ def _detect_targets(frame, mode, selected_person_model_id=None):
         ]
 
     if selected_person_model_id == "mediapipe_person":
-        return detect_mediapipe_targets(frame, mode)
+        return detect_mediapipe_targets(frame, mode, detector.person_net)
 
     input_size = 640
     scale = min(input_size / width, input_size / height)
@@ -1947,8 +1982,8 @@ def _detect_targets(frame, mode, selected_person_model_id=None):
         (input_size, input_size),
         swapRB=True,
     )
-    person_net.setInput(blob)
-    predictions = person_net.forward()[0].T
+    detector.person_net.setInput(blob)
+    predictions = detector.person_net.forward()[0].T
     boxes = []
     scores = []
     for prediction in predictions:
@@ -2253,6 +2288,15 @@ class LatestFrameCapture:
             self.thread.join(timeout=1)
 
 
+class StaleDetectionError(RuntimeError):
+    pass
+
+
+def detection_is_fresh(profile, detection_at, frame_at, detection_error, now):
+    max_age = max(1.0, 2 * profile.detection_interval_ms / 1000)
+    return bool(detection_at and frame_at and not detection_error and now - frame_at <= max_age)
+
+
 class CameraRuntime:
     def __init__(self, profile):
         self.profile = profile
@@ -2270,6 +2314,11 @@ class CameraRuntime:
         self.director_frame = None
         self.director_frame_at = 0.0
         self.director_frame_lock = threading.Lock()
+        self.detector = Detector()
+        self.pose_detector = Detector()
+        self.detection_condition = threading.Condition()
+        self.detection_generation = 0
+        self.pending_detection = None
         self.tracks = []
         self.next_target_id = 1
         self.track_lock = threading.Lock()
@@ -2315,6 +2364,8 @@ class CameraRuntime:
                 LOGGER.exception("PTZ konnte beim Ändern der Kameradaten nicht gestoppt werden")
         with self.profile_lock:
             self.profile = profile
+        if detection_changed:
+            self.invalidate_detection()
         if old.rtsp_url != profile.rtsp_url:
             with self.capture_lock:
                 if self.capture is not None:
@@ -2370,6 +2421,8 @@ class CameraRuntime:
             return
         self.threads = [
             threading.Thread(target=self.capture_loop, daemon=True),
+            threading.Thread(target=self.detection_loop, daemon=True),
+            threading.Thread(target=self.head_pose_loop, daemon=True),
             threading.Thread(target=self.ptz_keepalive_loop, daemon=True),
             threading.Thread(target=self.auto_follow_loop, daemon=True),
         ]
@@ -2378,6 +2431,9 @@ class CameraRuntime:
 
     def stop(self):
         self.stop_event.set()
+        self.invalidate_detection()
+        self.detector.close()
+        self.pose_detector.close()
         profile = self.get_profile()
         with self.state_lock:
             self.state.follow_enabled = False
@@ -2404,6 +2460,12 @@ class CameraRuntime:
             if thread is not threading.current_thread():
                 thread.join(timeout=2)
         self.threads.clear()
+
+    def invalidate_detection(self):
+        with self.detection_condition:
+            self.detection_generation += 1
+            self.pending_detection = None
+            self.detection_condition.notify_all()
 
     def snapshot(self):
         profile = self.get_profile()
@@ -2596,9 +2658,6 @@ class CameraRuntime:
 
     def capture_loop(self):
         reconnect_at = 0
-        next_detection_at = 0
-        previous_detection_at = 0
-        detection_profile = None
         next_preview_at = 0
         next_director_frame_at = 0
         while not self.stop_event.is_set():
@@ -2606,16 +2665,6 @@ class CameraRuntime:
                 time.sleep(0.25)
                 continue
             profile = self.get_profile()
-            next_detection_profile = (
-                profile.rtsp_url,
-                profile.tracking_mode,
-                profile.detection_interval_ms,
-                profile.person_model_id,
-            )
-            if next_detection_profile != detection_profile:
-                detection_profile = next_detection_profile
-                next_detection_at = 0
-                previous_detection_at = 0
             if not profile.rtsp_url:
                 self.update_state(connected=False, error="Videoquelle nicht konfiguriert")
                 time.sleep(0.5)
@@ -2639,6 +2688,7 @@ class CameraRuntime:
             if ok is None:
                 continue
             if not ok:
+                self.invalidate_detection()
                 self.update_state(
                     connected=False,
                     error=getattr(current_capture, "error", "") or "Stream unterbrochen",
@@ -2656,7 +2706,6 @@ class CameraRuntime:
                     self.native_preview_selected = None
                 with self.track_lock:
                     self.tracks.clear()
-                previous_detection_at = 0
                 with self.capture_lock:
                     current_capture.release()
                     if self.capture is current_capture:
@@ -2700,39 +2749,17 @@ class CameraRuntime:
                     head_pose_last_at=0.0,
                     head_pose_error="",
                 )
-            if now >= next_detection_at:
-                detection_started_at = time.monotonic()
-                try:
-                    boxes = detect_targets(
-                        frame,
-                        profile.tracking_mode,
-                        profile.person_model_id,
+            with self.detection_condition:
+                current_profile = self.get_profile()
+                if (
+                    profile.rtsp_url == current_profile.rtsp_url
+                    and profile.tracking_mode == current_profile.tracking_mode
+                    and profile.person_model_id == current_profile.person_model_id
+                ):
+                    self.pending_detection = (
+                        frame, frame_received_at, current_profile, self.detection_generation
                     )
-                except Exception as exc:
-                    LOGGER.exception("Personenerkennung fehlgeschlagen: Kamera %s", profile.id)
-                    with self.track_lock:
-                        self.tracks.clear()
-                    self.update_state(targets=[], people=0, detection_error=str(exc))
-                    next_detection_at = time.monotonic() + 5
-                else:
-                    detection_finished_at = time.monotonic()
-                    targets = self.assign_target_ids(boxes, frame_received_at)
-                    self.update_state(
-                        people=len(boxes),
-                        detection_duration_ms=(detection_finished_at - detection_started_at) * 1000,
-                        detection_cycle_ms=(detection_started_at - previous_detection_at) * 1000
-                        if previous_detection_at
-                        else 0,
-                        detection_runs=self.state.detection_runs + 1,
-                        detection_last_at=time.time(),
-                        detection_frame_received_at=frame_received_at,
-                        targets=targets,
-                        detection_error="",
-                    )
-                    previous_detection_at = detection_started_at
-                    next_detection_at = (
-                        detection_finished_at + profile.detection_interval_ms / 1000
-                    )
+                    self.detection_condition.notify()
 
             with self.state_lock:
                 targets_to_draw = [target.copy() for target in self.state.targets]
@@ -2744,6 +2771,7 @@ class CameraRuntime:
                 "face": "Kopf",
             }[profile.tracking_mode]
             if not NATIVE_DESKTOP:
+                frame = frame.copy()
                 for target in targets_to_draw:
                     x, y, w, h = target["x"], target["y"], target["w"], target["h"]
                     color = (0, 220, 255) if target["id"] == selected else (0, 255, 120)
@@ -2788,6 +2816,119 @@ class CameraRuntime:
                 self.update_state(last_frame_at=time.time())
                 next_preview_at = preview_at + PREVIEW_INTERVAL_SECONDS
 
+    def detection_loop(self):
+        next_detection_at = 0.0
+        previous_detection_at = 0.0
+        previous_generation = None
+        while not self.stop_event.is_set():
+            with self.detection_condition:
+                while not self.stop_event.is_set():
+                    if previous_generation != self.detection_generation:
+                        previous_generation = self.detection_generation
+                        next_detection_at = 0.0
+                        previous_detection_at = 0.0
+                    remaining = next_detection_at - time.monotonic()
+                    if self.pending_detection is not None and remaining <= 0:
+                        frame, received_at, profile, generation = self.pending_detection
+                        self.pending_detection = None
+                        break
+                    self.detection_condition.wait(
+                        timeout=max(remaining, 0.0) if self.pending_detection is not None else None
+                    )
+                else:
+                    return
+
+            started_at = time.monotonic()
+            try:
+                boxes = detect_targets(
+                    frame, profile.tracking_mode, profile.person_model_id, self.detector
+                )
+            except Exception as exc:
+                LOGGER.exception("Personenerkennung fehlgeschlagen: Kamera %s", profile.id)
+                self.detector.reset_person_model()
+                with self.detection_condition:
+                    if generation == self.detection_generation and not self.stop_event.is_set():
+                        with self.track_lock:
+                            self.tracks.clear()
+                        self.update_state(targets=[], people=0, detection_error=str(exc))
+                next_detection_at = time.monotonic() + 5
+                continue
+
+            finished_at = time.monotonic()
+            with self.detection_condition:
+                if generation != self.detection_generation or self.stop_event.is_set():
+                    continue
+                targets = self.assign_target_ids(boxes, received_at)
+                with self.state_lock:
+                    self.state.people = len(boxes)
+                    self.state.detection_duration_ms = (finished_at - started_at) * 1000
+                    self.state.detection_cycle_ms = (
+                        (started_at - previous_detection_at) * 1000
+                        if previous_detection_at else 0
+                    )
+                    self.state.detection_runs += 1
+                    self.state.detection_last_at = time.time()
+                    self.state.detection_frame_received_at = received_at
+                    self.state.targets = targets
+                    self.state.detection_error = ""
+            previous_detection_at = started_at
+            next_detection_at = finished_at + profile.detection_interval_ms / 1000
+
+    def head_pose_loop(self):
+        active = False
+        while not self.stop_event.wait(DirectorRuntime.head_pose_sample_interval):
+            if not director_runtime.is_enabled():
+                if active:
+                    self.update_state(
+                        head_pose_score=0.0, head_pose_last_at=0.0, head_pose_error=""
+                    )
+                    active = False
+                continue
+            active = True
+            frame, frame_at = self.get_director_frame()
+            if frame is None or time.monotonic() - frame_at > 0.75:
+                self.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=0.0,
+                    head_pose_error="Kein aktuelles Kamerabild",
+                )
+                continue
+            target_bounds = self.get_director_target_bounds()
+            if target_bounds is None:
+                self.update_state(
+                    head_pose_score=0.0,
+                    head_pose_last_at=time.time(),
+                    head_pose_error="Keine Person erkannt",
+                )
+                continue
+            with self.detection_condition:
+                generation = self.detection_generation
+            try:
+                score = detect_head_pose_score(frame, target_bounds, self.pose_detector)
+            except Exception as exc:
+                LOGGER.exception(
+                    "Kopfpose konnte nicht bewertet werden: Kamera %s", self.get_profile().name
+                )
+                with self.detection_condition:
+                    current = generation == self.detection_generation
+                    if current and director_runtime.is_enabled() and not self.stop_event.is_set():
+                        self.update_state(
+                            head_pose_score=0.0, head_pose_last_at=0.0, head_pose_error=str(exc)
+                        )
+                if current:
+                    self.stop_event.wait(5)
+                continue
+            with self.detection_condition:
+                if (
+                    generation == self.detection_generation
+                    and director_runtime.is_enabled()
+                    and not self.stop_event.is_set()
+                    and time.monotonic() - frame_at <= 0.75
+                ):
+                    self.update_state(
+                        head_pose_score=score, head_pose_last_at=time.time(), head_pose_error=""
+                    )
+
     def ptz_context(self):
         profile = self.get_profile()
         if not vault_unlocked:
@@ -2817,15 +2958,30 @@ class CameraRuntime:
         with self.motion_lock:
             self._perform_ptz_locked(pan, tilt, zoom, stop)
 
-    def perform_auto_ptz(self, pan=0, tilt=0, zoom=0, stop=False):
+    def perform_auto_ptz(self, pan=0, tilt=0, zoom=0, stop=False, fresh_frame_at=None):
         with self.motion_lock:
             with self.state_lock:
                 if not self.state.follow_enabled:
                     return False
-            self._perform_ptz_locked(pan, tilt, zoom, stop)
+            self._perform_ptz_locked(pan, tilt, zoom, stop, fresh_frame_at)
             return True
 
-    def _perform_ptz_locked(self, pan=0, tilt=0, zoom=0, stop=False):
+    def require_fresh_detection(self, frame_at):
+        profile = self.get_profile()
+        with self.state_lock:
+            fresh = (
+                self.state.connected
+                and self.state.detection_frame_received_at == frame_at
+                and detection_is_fresh(
+                    profile, self.state.detection_last_at,
+                    self.state.detection_frame_received_at,
+                    self.state.detection_error, time.monotonic(),
+                )
+            )
+        if not fresh:
+            raise StaleDetectionError("Erkennung ist nicht mehr aktuell")
+
+    def _perform_ptz_locked(self, pan=0, tilt=0, zoom=0, stop=False, fresh_frame_at=None):
         _, ptz, profile_token = self.ptz_context()
         try:
             if stop:
@@ -2835,6 +2991,8 @@ class CameraRuntime:
                 request.Zoom = True
                 ptz.Stop(request)
                 return
+            if fresh_frame_at is not None:
+                self.require_fresh_detection(fresh_frame_at)
             request = ptz.create_type("ContinuousMove")
             request.ProfileToken = profile_token
             request.Velocity = {
@@ -2846,6 +3004,8 @@ class CameraRuntime:
             }
             request.Timeout = "PT1S"
             ptz.ContinuousMove(request)
+        except StaleDetectionError:
+            raise
         except Exception:
             with self.ptz_cache_lock:
                 self.ptz_cache = None
@@ -2856,16 +3016,18 @@ class CameraRuntime:
         with self.motion_lock:
             self._goto_preset_locked(token)
 
-    def auto_goto_preset(self, token):
+    def auto_goto_preset(self, token, fresh_frame_at=None):
         with self.motion_lock:
             with self.state_lock:
                 if not self.state.follow_enabled:
                     return False
-            self._goto_preset_locked(token)
+            self._goto_preset_locked(token, fresh_frame_at)
             return True
 
-    def _goto_preset_locked(self, token):
+    def _goto_preset_locked(self, token, fresh_frame_at=None):
         _, ptz, profile_token = self.ptz_context()
+        if fresh_frame_at is not None:
+            self.require_fresh_detection(fresh_frame_at)
         request = ptz.create_type("GotoPreset")
         request.ProfileToken = profile_token
         request.PresetToken = token
@@ -2945,6 +3107,7 @@ class CameraRuntime:
         last_evaluated_detection_at = 0
         lost_since = None
         preset_returned = False
+        stale_stop_pending = False
         pan_tilt_pulse = PanTiltPulse()
         zoom_delay = ZoomDelay()
         zoom_pulse = ZoomPulse()
@@ -2958,6 +3121,7 @@ class CameraRuntime:
                 targets = [target.copy() for target in self.state.targets]
                 detection_at = self.state.detection_last_at
                 detection_frame_at = self.state.detection_frame_received_at
+                detection_error = self.state.detection_error
             with self.follow_lock:
                 target_id = self.selected_target_id
             if not enabled:
@@ -2969,6 +3133,7 @@ class CameraRuntime:
                 last_evaluated_detection_at = 0
                 lost_since = None
                 preset_returned = False
+                stale_stop_pending = False
                 self.stop_event.wait(0.2)
                 continue
             if not connected or not profile.onvif_host:
@@ -2979,10 +3144,48 @@ class CameraRuntime:
                 if last_velocity is not None:
                     try:
                         self.perform_auto_ptz(stop=True)
-                    except Exception:
+                        last_velocity = None
+                    except Exception as exc:
                         LOGGER.exception("PTZ-Stop bei Streamverlust fehlgeschlagen")
-                    last_velocity = None
+                        self.update_state(follow_error=str(exc))
                 self.update_state(follow_state="Wartet auf Kamera oder ONVIF")
+                self.stop_event.wait(0.2)
+                continue
+            now = time.monotonic()
+            stale = not detection_is_fresh(
+                profile, detection_at, detection_frame_at, detection_error, now
+            )
+            if stale:
+                pan_tilt_pulse.reset()
+                zoom_delay.reset()
+                zoom_pulse.reset()
+                zoom_context = None
+                lost_since = None
+                if last_velocity not in (None, (0, 0, 0)) or preset_returned:
+                    stale_stop_pending = True
+            if stale_stop_pending:
+                try:
+                    if not self.perform_auto_ptz(stop=True):
+                        stale_stop_pending = False
+                        last_velocity = None
+                        preset_returned = False
+                        continue
+                except Exception as exc:
+                    LOGGER.exception("PTZ-Stop bei veralteter Erkennung fehlgeschlagen")
+                    self.update_state(
+                        follow_state="Wartet auf PTZ-Stopp",
+                        follow_error=str(exc),
+                    )
+                    self.stop_event.wait(0.2)
+                    continue
+                stale_stop_pending = False
+                last_velocity = None
+                preset_returned = False
+            if stale:
+                self.update_state(
+                    follow_state="Wartet auf frische Erkennung",
+                    follow_error="",
+                )
                 self.stop_event.wait(0.2)
                 continue
             target = next((item for item in targets if item["id"] == target_id), None)
@@ -3014,12 +3217,16 @@ class CameraRuntime:
                     and not preset_returned
                 ):
                     try:
-                        if self.auto_goto_preset(profile.preset_token):
+                        if self.auto_goto_preset(
+                            profile.preset_token, fresh_frame_at=detection_frame_at
+                        ):
                             preset_returned = True
                             self.update_state(
                                 follow_state="Ziel verloren · zurück zum Preset",
                                 follow_error="",
                             )
+                    except StaleDetectionError:
+                        continue
                     except Exception as exc:
                         LOGGER.exception("Preset-Rückkehr fehlgeschlagen")
                         self.update_state(
@@ -3138,6 +3345,7 @@ class CameraRuntime:
                             pan=velocity[0],
                             tilt=velocity[1],
                             zoom=velocity[2],
+                            fresh_frame_at=detection_frame_at,
                         ):
                             last_velocity = None
                             pan_tilt_pulse.reset()
@@ -3150,12 +3358,21 @@ class CameraRuntime:
                     last_velocity = velocity
                     last_command_at = time.monotonic()
                     pan_tilt_pulse.stopped(last_command_at)
+                except StaleDetectionError:
+                    stale_stop_pending = last_velocity not in (None, (0, 0, 0))
+                    continue
                 except Exception as exc:
                     LOGGER.exception("Auto-Follow konnte PTZ nicht steuern")
+                    error = str(exc)
+                    try:
+                        self.perform_auto_ptz(stop=True)
+                    except Exception as stop_exc:
+                        LOGGER.exception("PTZ-Stop nach Steuerungsfehler fehlgeschlagen")
+                        error = f"{error}; PTZ-Stop fehlgeschlagen: {stop_exc}"
                     self.update_state(
                         follow_enabled=False,
                         follow_state="Auto-Follow gestoppt",
-                        follow_error=str(exc),
+                        follow_error=error,
                     )
                     last_velocity = None
                     pan_tilt_pulse.reset()
@@ -3177,6 +3394,7 @@ class DirectorRuntime:
     def __init__(self):
         self.settings = DirectorSettings()
         self.settings_lock = threading.RLock()
+        self.enabled_event = threading.Event()
         self.status = {
             "connected": False,
             "error": "Director aus",
@@ -3199,6 +3417,10 @@ class DirectorRuntime:
         settings = DirectorSettings.model_validate(settings)
         with self.settings_lock:
             self.settings = settings
+            if settings.enabled:
+                self.enabled_event.set()
+            else:
+                self.enabled_event.clear()
             if settings.enabled and (
                 self.thread is None or not self.thread.is_alive()
             ):
@@ -3221,8 +3443,7 @@ class DirectorRuntime:
             self.update_status(enabled=True, error="vMix wird verbunden …")
 
     def is_enabled(self):
-        with self.settings_lock:
-            return self.settings.enabled and vault_unlocked
+        return self.enabled_event.is_set() and vault_unlocked
 
     def get_settings(self):
         with self.settings_lock:
@@ -3306,46 +3527,7 @@ class DirectorRuntime:
                 return profile, "presentation"
         return None, ""
 
-    def sample_head_pose(self, runtimes, now):
-        for runtime in runtimes:
-            frame, frame_at = runtime.get_director_frame()
-            if frame is None or now - frame_at > 0.75:
-                runtime.update_state(
-                    head_pose_score=0.0,
-                    head_pose_last_at=0.0,
-                    head_pose_error="Kein aktuelles Kamerabild",
-                )
-                continue
-            target_bounds = runtime.get_director_target_bounds()
-            if target_bounds is None:
-                runtime.update_state(
-                    head_pose_score=0.0,
-                    head_pose_last_at=time.time(),
-                    head_pose_error="Keine Person erkannt",
-                )
-                continue
-            try:
-                score = detect_head_pose_score(frame, target_bounds)
-            except Exception as exc:
-                LOGGER.exception(
-                    "Kopfpose konnte nicht bewertet werden: Kamera %s",
-                    runtime.get_profile().name,
-                )
-                runtime.update_state(
-                    head_pose_score=0.0,
-                    head_pose_last_at=0.0,
-                    head_pose_error=str(exc),
-                )
-                return False
-            runtime.update_state(
-                head_pose_score=score,
-                head_pose_last_at=time.time(),
-                head_pose_error="",
-            )
-        return True
-
     def run(self):
-        next_head_pose_at = 0.0
         while not self.stop_event.is_set():
             settings = self.get_settings()
             if not settings.enabled or not vault_unlocked:
@@ -3373,20 +3555,6 @@ class DirectorRuntime:
                 vmix_state.active_input_key,
                 profiles,
             )
-            now = time.monotonic()
-            if active_profile is None:
-                for runtime in runtimes:
-                    runtime.update_state(
-                        head_pose_score=0.0,
-                        head_pose_last_at=0.0,
-                        head_pose_error="",
-                    )
-            elif now >= next_head_pose_at:
-                if not self.sample_head_pose(runtimes, now):
-                    next_head_pose_at = time.monotonic() + 5.0
-                else:
-                    next_head_pose_at = time.monotonic() + self.head_pose_sample_interval
-
             scores = {
                 runtime.get_profile().id: score
                 for runtime in runtimes
@@ -3446,40 +3614,40 @@ director_runtime = DirectorRuntime()
 
 
 def sync_camera_runtimes():
-    profiles = VaultSettings.model_validate(vault_data).cameras if vault_unlocked else []
-    director_settings = (
-        VaultSettings.model_validate(vault_data).director
-        if vault_unlocked
-        else DirectorSettings()
-    )
-    director_runtime.configure(director_settings)
-    desired = {profile.id: profile for profile in profiles}
-    to_stop = []
-    to_start = []
-    with camera_runtimes_lock:
-        for camera_id in tuple(camera_runtimes):
-            if camera_id not in desired:
-                to_stop.append(camera_runtimes.pop(camera_id))
-        for camera_id, profile in desired.items():
-            runtime = camera_runtimes.get(camera_id)
-            if runtime is None:
-                runtime = CameraRuntime(profile)
-                camera_runtimes[camera_id] = runtime
-                to_start.append(runtime)
-            else:
-                runtime.update_profile(profile)
-    for runtime in to_stop:
-        runtime.stop()
-    for runtime in to_start:
-        runtime.start()
+    with camera_runtimes_sync_lock:
+        settings = VaultSettings.model_validate(vault_data) if vault_unlocked else VaultSettings()
+        director_runtime.configure(settings.director)
+        desired = {profile.id: profile for profile in settings.cameras}
+        to_stop = []
+        to_start = []
+        to_update = []
+        with camera_runtimes_lock:
+            for camera_id in tuple(camera_runtimes):
+                if camera_id not in desired:
+                    to_stop.append(camera_runtimes.pop(camera_id))
+            for camera_id, profile in desired.items():
+                runtime = camera_runtimes.get(camera_id)
+                if runtime is None:
+                    runtime = CameraRuntime(profile)
+                    camera_runtimes[camera_id] = runtime
+                    to_start.append(runtime)
+                else:
+                    to_update.append((runtime, profile))
+        for runtime in to_start:
+            runtime.start()
+        for runtime in to_stop:
+            runtime.stop()
+        for runtime, profile in to_update:
+            runtime.update_profile(profile)
 
 
 def stop_camera_runtimes():
-    with camera_runtimes_lock:
-        runtimes = tuple(camera_runtimes.values())
-        camera_runtimes.clear()
-    for runtime in runtimes:
-        runtime.stop()
+    with camera_runtimes_sync_lock:
+        with camera_runtimes_lock:
+            runtimes = tuple(camera_runtimes.values())
+            camera_runtimes.clear()
+        for runtime in runtimes:
+            runtime.stop()
 
 
 def get_camera_runtime(camera_id):
@@ -3757,6 +3925,7 @@ async def shutdown():
     stop_capture.set()
     director_runtime.stop()
     stop_camera_runtimes()
+    legacy_detector.close()
     if vault_unlocked and onvif_host:
         try:
             with motion_lock:
@@ -3867,6 +4036,7 @@ def create_ptz_connection(profile, transport=None):
         raise HTTPException(status_code=400, detail="ONVIF is not configured")
     try:
         from onvif import ONVIFCamera
+        from zeep.transports import Transport
     except ImportError as exc:
         raise HTTPException(
             status_code=500,
@@ -3877,8 +4047,9 @@ def create_ptz_connection(profile, transport=None):
     options = {}
     if getattr(sys, "frozen", False):
         options["wsdl_dir"] = str(resource_path("wsdl"))
-    if transport is not None:
-        options["transport"] = transport
+    options["transport"] = transport if transport is not None else Transport(
+        timeout=2, operation_timeout=2
+    )
     return ONVIFCamera(
         host, profile.onvif_port, profile.onvif_username, profile.onvif_password, **options
     )

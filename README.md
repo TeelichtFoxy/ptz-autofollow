@@ -65,6 +65,11 @@ Distributionen benötigen dafür das FUSE-2-Kompatibilitätspaket.
 
 Eine GitHub-Actions-Testmatrix prüft Windows, Linux und macOS mit Python 3.11
 bis 3.14. Release-Installer werden beim Erstellen eines Versions-Tags gebaut.
+Beta-Versionen sind auf GitHub als Vorabversion markiert und über ihren
+Versions-Tag und ihre Installer später erneut verfügbar. Beta und stabile
+Version verwenden dieselben lokalen Benutzerdaten; vor einem Versionswechsel
+den Tresor sichern. Unter Windows und macOS ersetzt die Installation derselben
+App die vorhandene Version.
 
 ## Start aus dem Quellcode
 
@@ -95,6 +100,23 @@ Anschließend auf allen Plattformen:
 python -m pip install -r requirements.txt
 python desktop_launcher.py
 ```
+
+Unter Windows enthält die Quellcode-Installation DirectML. Für die zusätzliche
+CUDA-Auswahl wird der getrennte CUDA-Prozess in einer eigenen Umgebung gebaut:
+
+```powershell
+py -3.11 -m venv build/cuda-env
+build/cuda-env/Scripts/python -m pip install -r requirements-cuda.txt
+build/cuda-env/Scripts/python -m PyInstaller --clean --noconfirm cuda_worker.spec
+$env:PTZ_CUDA_WORKER = (Resolve-Path dist/PTZ-CUDA-Worker/PTZ-CUDA-Worker.exe).Path
+python desktop_launcher.py
+```
+
+Der Windows-Installer enthält diesen Prozess und die benötigten CUDA-Bibliotheken
+bereits. Ein kompatibler NVIDIA-Treiber muss installiert sein. Für die
+mitgelieferten NVIDIA-Bibliotheken gelten die jeweiligen
+[CUDA-](https://docs.nvidia.com/cuda/eula/index.html) und
+[cuDNN-Lizenzbedingungen](https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/eula.html).
 
 RTSP und MPEG-TS über UDP/TCP verwenden OpenCV. Für RTMP, SRT und RTP wird
 zusätzlich ein FFmpeg mit den entsprechenden Protokollen und den H.264- und
@@ -154,10 +176,10 @@ Quelle vollständig eingegeben werden.
 Bis zu acht Kameras lassen sich als getrennte Profile im verschlüsselten
 Tresor speichern. Das Raster zeigt alle konfigurierten Livebilder gleichzeitig;
 Erkennung, Zielrahmen, Zentriertoleranz, ONVIF/PTZ und Presets werden pro Kamera
-verwaltet.
-Die Modellerkennung wird zwischen Kameras geteilt und nacheinander ausgeführt.
-Bei vielen oder hochauflösenden Streams kann deshalb der tatsächlich gemessene
-Erkennungsabstand größer als das eingestellte Intervall sein.
+verwaltet. Jede Kamera verarbeitet ihre Vorschau und Erkennung unabhängig;
+auch die Kopfposenbewertung des Directors läuft separat pro Kamera.
+Bei vielen oder hochauflösenden Streams können gemeinsam genutzte CPU, GPU
+oder Speicher dennoch den tatsächlich gemessenen Erkennungsabstand vergrößern.
 Das Intervall ist die Mindestpause zwischen Inferenzläufen, keine Garantie für
 eine Ende-zu-Ende-Latenz von 20 ms; Modelllaufzeit, Kamerabildrate und
 Stream-Pufferung begrenzen die erreichbare Reaktionszeit.
@@ -169,13 +191,22 @@ geringe Latenz sollten Kamera und Rechner per Kabel verbunden sein; in der
 Kamera helfen H.264 ohne B-Frames, eine kurze GOP und deaktivierte
 „Smart Codec“-/Extra-Puffer-Funktionen. Kamera-interne Puffer bleiben
 außerhalb des Einflusses der App.
-Die Leistungseinstellungen bieten CPU und verfügbare ONNX-Runtime-Anbieter an,
-zum Beispiel Apple GPU/Neural Engine über Core ML, CUDA-Geräte oder DirectML.
-Welche Auswahl erscheint, hängt von Runtime, Treibern und GPU ab. YuNet für
+Die Leistungseinstellungen bieten CPU und verfügbare ONNX-Runtime-Anbieter an.
+Der Windows-Installer enthält DirectML sowie einen getrennten CUDA-Prozess;
+CUDA benötigt eine unterstützte NVIDIA-GPU und einen passenden NVIDIA-Treiber.
+DirectML verwendet derzeit den Windows-Standardadapter 0, der bei mehreren
+Grafikkarten nicht unbedingt die NVIDIA-GPU ist. CUDA-Geräte werden einzeln
+aufgeführt. Welche Auswahl erscheint, hängt von Runtime, Treibern und GPU ab.
+YuNet für
 Gesicht/Kopfausrichtung läuft derzeit auf der CPU. Die Anzeige „App ab
 Decoder“ zeigt das aktuelle Alter des angezeigten Bildes und den Durchschnitt
 der angezeigten Bilder der letzten fünf Sekunden. Sie misst nicht die Kamera-
 oder Netzwerkpufferung.
+
+Die CUDA-Inferenz nutzt eine authentifizierte lokale Verbindung zum separaten
+Prozess. Schreibvorgang und Antwort haben zusammen ein Zeitlimit von
+60 Sekunden; bei einem Fehler wird der Prozess beendet und die Erkennung
+meldet den Fehler. Beim nächsten Erkennungsversuch wird er neu gestartet.
 
 Die Vorschau jeder Kamera zeigt außerdem die ONVIF-Rundlaufzeit: die Dauer
 einer `GetStatus`-Anfrage vom Programm zur Kamera und zurück. Die Prüfung
@@ -183,6 +214,7 @@ erfolgt alle zehn Sekunden über eine separate Verbindung, damit sie PTZ-Befehle
 nicht blockiert. Ein fehlgeschlagener oder nicht unterstützter Statusabruf wird
 als Fehler statt als Latenz angezeigt. Diese Messung ist weder ein Netzwerk-Ping
 noch die Zeit bis zur sichtbaren Kamerabewegung im Videobild.
+Auch die ONVIF-Steuerverbindung verwendet Netzwerk-Timeouts von zwei Sekunden.
 
 ## Netzwerk-API
 
@@ -327,6 +359,18 @@ nächsten liegt. Das kann eine andere Person sein; eine Identitätsprüfung
 findet nicht statt. Ist niemand zu sehen, hält die Kamera beziehungsweise
 fährt nach der eingestellten Wartezeit zum Rückkehr-Preset. Auto-Follow muss
 weiterhin zuerst manuell aktiviert werden.
+
+Bei einem Erkennungsfehler oder zu alten Bildern stoppt Auto-Follow die
+Bewegung und wartet auf eine frische Erkennung, ohne wegen dieses Ausfalls
+eine Presetfahrt auszulösen. Der zulässige Bildalter-Grenzwert beträgt
+mindestens eine Sekunde beziehungsweise das Doppelte des eingestellten
+Erkennungsintervalls, falls dieses höher ist. Längere Intervalle bedeuten
+deshalb einen späteren Stopp. Das Bildalter wird ab Empfang durch den Decoder
+gemessen; Verzögerungen in Kamera und Netzwerk sind darin nicht enthalten.
+Ein fehlgeschlagener Stopp wird angezeigt und erneut versucht, bevor die
+Verfolgung weiterläuft. Kamera und Netzwerk müssen den Stopp empfangen;
+die App kann eine sichere Bewegung nicht garantieren, wenn die Verbindung
+ausfällt oder die Kamera ONVIF-Zeitlimits ignoriert.
 
 Für ruhigeres Zoomen lassen sich pro Kamera die Zoom-Toleranz (0–50 %), die
 Zoom-Verzögerung (0–10 Sekunden), die Zoomgeschwindigkeit, die maximale

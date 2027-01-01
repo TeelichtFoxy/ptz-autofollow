@@ -66,6 +66,7 @@ class PackagingResourceTests(unittest.TestCase):
             "operator",
             "test-secret",
             wsdl_dir=str(Path("/bundle/wsdl")),
+            transport=camera.call_args.kwargs["transport"],
         )
 
 

@@ -8,12 +8,181 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from fastapi import HTTPException
+import numpy as np
 from pydantic import ValidationError
 
 import app
 
 
 class CameraProfileTests(unittest.TestCase):
+    def test_slow_profile_update_does_not_hold_camera_registry_lock(self):
+        profile = app.CameraProfile(id="camera", name="Kamera")
+        runtime = Mock()
+        updating = threading.Event()
+        unblock = threading.Event()
+
+        def update(_profile):
+            updating.set()
+            unblock.wait(timeout=3)
+
+        runtime.update_profile.side_effect = update
+        settings = app.VaultSettings(cameras=[profile]).model_dump()
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "vault_data", settings),
+            patch.object(app, "camera_runtimes", {"camera": runtime}),
+            patch.object(app.director_runtime, "configure"),
+        ):
+            thread = threading.Thread(target=app.sync_camera_runtimes)
+            thread.start()
+            try:
+                self.assertTrue(updating.wait(timeout=2))
+                acquired = app.camera_runtimes_lock.acquire(timeout=0.2)
+                if acquired:
+                    app.camera_runtimes_lock.release()
+                self.assertTrue(acquired, "slow profile update blocked the camera registry")
+            finally:
+                unblock.set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
+    def test_onvif_control_uses_bounded_network_timeouts(self):
+        profile = app.CameraProfile(id="camera", name="Kamera", onvif_host="camera")
+        with patch.object(app, "vault_unlocked", True), patch("onvif.ONVIFCamera") as camera:
+            app.create_ptz_connection(profile)
+        transport = camera.call_args.kwargs["transport"]
+        self.assertEqual(transport.load_timeout, 2)
+        self.assertEqual(transport.operation_timeout, 2)
+
+    def test_concurrent_profile_syncs_do_not_restore_an_older_profile(self):
+        old = app.CameraProfile(id="camera", name="Alt")
+        new = old.model_copy(update={"name": "Neu"})
+        runtime = Mock()
+        updating = threading.Event()
+        unblock = threading.Event()
+
+        def update(profile):
+            if profile.name == "Alt":
+                updating.set()
+                unblock.wait(timeout=3)
+
+        runtime.update_profile.side_effect = update
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "vault_data", app.VaultSettings(cameras=[old]).model_dump()),
+            patch.object(app, "camera_runtimes", {"camera": runtime}),
+            patch.object(app.director_runtime, "configure"),
+        ):
+            first = threading.Thread(target=app.sync_camera_runtimes)
+            second = None
+            first.start()
+            try:
+                self.assertTrue(updating.wait(timeout=2))
+                app.vault_data = app.VaultSettings(cameras=[new]).model_dump()
+                second = threading.Thread(target=app.sync_camera_runtimes)
+                second.start()
+            finally:
+                unblock.set()
+                first.join(timeout=3)
+                if second is not None:
+                    second.join(timeout=3)
+            self.assertFalse(first.is_alive())
+            self.assertIsNotNone(second)
+            self.assertFalse(second.is_alive())
+            self.assertEqual(
+                [call.args[0].name for call in runtime.update_profile.call_args_list],
+                ["Alt", "Neu"],
+            )
+
+    def test_preview_remains_live_while_detection_is_busy(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", rtsp_url="rtsp://camera/stream"
+        ))
+        detecting = threading.Event()
+        finish_detection = threading.Event()
+
+        class FakeCapture:
+            def isOpened(self):
+                return True
+
+            def read_with_timestamp(self):
+                time.sleep(0.01)
+                return True, np.zeros((24, 32, 3), dtype=np.uint8), time.monotonic()
+
+        def blocked_detection(*_args):
+            detecting.set()
+            finish_detection.wait(timeout=3)
+            return []
+
+        runtime.capture = FakeCapture()
+        threads = [
+            threading.Thread(target=runtime.capture_loop, daemon=True),
+            threading.Thread(target=runtime.detection_loop, daemon=True),
+        ]
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "NATIVE_DESKTOP", True),
+            patch.object(app.director_runtime, "is_enabled", return_value=False),
+            patch("app.detect_targets", side_effect=blocked_detection),
+        ):
+            try:
+                for thread in threads:
+                    thread.start()
+                self.assertTrue(detecting.wait(timeout=2))
+                deadline = time.monotonic() + 2
+                first = 0
+                while time.monotonic() < deadline:
+                    _, current, _, _ = runtime.get_native_preview()
+                    if first and current > first:
+                        break
+                    if current and not first:
+                        first = current
+                    time.sleep(0.01)
+                else:
+                    self.fail("preview stopped while detection was blocked")
+            finally:
+                runtime.stop_event.set()
+                runtime.invalidate_detection()
+                finish_detection.set()
+                for thread in threads:
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_old_detection_is_discarded_after_camera_change(self):
+        runtime = app.CameraRuntime(app.CameraProfile(id="camera", name="Kamera"))
+        detecting = threading.Event()
+        finish_detection = threading.Event()
+
+        def blocked_detection(*_args):
+            detecting.set()
+            finish_detection.wait(timeout=3)
+            return [(10, 10, 20, 20)]
+
+        thread = threading.Thread(target=runtime.detection_loop, daemon=True)
+        with patch("app.detect_targets", side_effect=blocked_detection):
+            try:
+                thread.start()
+                with runtime.detection_condition:
+                    runtime.pending_detection = (
+                        np.zeros((24, 32, 3), dtype=np.uint8),
+                        time.monotonic(),
+                        runtime.get_profile(),
+                        runtime.detection_generation,
+                    )
+                    runtime.detection_condition.notify()
+                self.assertTrue(detecting.wait(timeout=2))
+                runtime.update_profile(runtime.get_profile().model_copy(update={"tracking_mode": "face"}))
+                finish_detection.set()
+                time.sleep(0.05)
+                self.assertEqual(runtime.state.targets, [])
+                self.assertEqual(runtime.state.detection_runs, 0)
+            finally:
+                runtime.stop_event.set()
+                runtime.invalidate_detection()
+                finish_detection.set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
     def test_onvif_roundtrip_performs_fresh_requests_and_clears_failed_measurements(self):
         runtime = app.CameraRuntime(app.CameraProfile(
             id="camera", name="Kamera", onvif_host="camera"

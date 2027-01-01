@@ -122,6 +122,213 @@ class FollowLogicTests(unittest.TestCase):
         self.assertEqual(commands[1], {"stop": True})
         self.assertEqual(len(commands), 2)
 
+    def test_stale_detection_stops_motion_and_resumes_only_with_fresh_frame(self):
+        profile = app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            zoom_speed=0.3, zoom_pulse_ms=2000,
+            lost_target_action="preset", lost_target_delay_seconds=1, preset_token="home",
+        )
+        runtime = app.CameraRuntime(profile)
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        clock = [10.0]
+        commands = []
+
+        class FakeStopEvent:
+            step = 0
+
+            def is_set(self):
+                return self.step >= 3
+
+            def wait(self, _seconds):
+                self.step += 1
+                if self.step == 1:
+                    clock[0] = 12.0
+                elif self.step == 2:
+                    clock[0] = 12.1
+                    runtime.update_state(
+                        detection_last_at=2, detection_frame_received_at=clock[0]
+                    )
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=lambda **kw: commands.append(kw) or True
+        ), patch.object(runtime, "auto_goto_preset") as preset:
+            runtime.auto_follow_loop()
+
+        self.assertLess(commands[0]["pan"], 0)
+        self.assertEqual(commands[0]["zoom"], -0.3)
+        self.assertEqual(commands[1], {"stop": True})
+        self.assertLess(commands[2]["pan"], 0)
+        preset.assert_not_called()
+
+    def test_old_detection_never_moves_or_starts_preset(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            lost_target_action="preset", lost_target_delay_seconds=1, preset_token="home",
+        ))
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=1,
+        )
+        runtime.stop_event = Mock()
+        runtime.stop_event.is_set.side_effect = [False, True]
+        with patch("app.time.monotonic", return_value=10), patch.object(
+            runtime, "perform_auto_ptz", return_value=True
+        ) as move, patch.object(runtime, "auto_goto_preset") as preset:
+            runtime.auto_follow_loop()
+        move.assert_not_called()
+        preset.assert_not_called()
+        self.assertIn("Erkennung", runtime.state.follow_state)
+
+    def test_slow_ptz_connection_cannot_send_a_now_stale_command(self):
+        profile = app.CameraProfile(id="camera", name="Kamera", onvif_host="camera")
+        runtime = app.CameraRuntime(profile)
+        runtime.update_state(
+            follow_enabled=True, connected=True,
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        ptz = Mock()
+        clock = [10.0]
+
+        def context():
+            clock[0] = 12.0
+            return None, ptz, "profile"
+
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "ptz_context", side_effect=context
+        ):
+            with self.assertRaises(app.StaleDetectionError):
+                runtime.perform_auto_ptz(pan=0.1, fresh_frame_at=10)
+        ptz.ContinuousMove.assert_not_called()
+
+    def test_slow_ptz_connection_cannot_start_stale_preset_return(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+        ))
+        runtime.update_state(
+            follow_enabled=True, connected=True,
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        ptz = Mock()
+        clock = [10.0]
+
+        def context():
+            clock[0] = 12.0
+            return None, ptz, "profile"
+
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "ptz_context", side_effect=context
+        ):
+            with self.assertRaises(app.StaleDetectionError):
+                runtime.auto_goto_preset("home", fresh_frame_at=10)
+        ptz.GotoPreset.assert_not_called()
+
+    def test_failed_stale_stop_is_retried_before_follow_resumes(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+        ))
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        clock = [10.0]
+        commands = []
+
+        class FakeStopEvent:
+            step = 0
+
+            def is_set(self):
+                return self.step >= 3
+
+            def wait(self, _seconds):
+                self.step += 1
+                if self.step == 1:
+                    clock[0] = 12.0
+                elif self.step == 2:
+                    clock[0] = 12.1
+                    runtime.update_state(
+                        detection_last_at=2, detection_frame_received_at=clock[0]
+                    )
+
+        def send(**command):
+            commands.append(command)
+            if command.get("stop") and sum(bool(c.get("stop")) for c in commands) == 1:
+                raise TimeoutError("offline")
+            return True
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", side_effect=send
+        ), self.assertLogs(app.LOGGER, level="ERROR"):
+            runtime.auto_follow_loop()
+
+        self.assertEqual([bool(command.get("stop")) for command in commands], [False, True, True, False])
+
+    def test_detection_error_does_not_trigger_lost_target_preset(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+            detection_interval_ms=5000, lost_target_action="preset",
+            lost_target_delay_seconds=1, preset_token="home",
+        ))
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[], detection_last_at=1, detection_frame_received_at=10,
+            detection_error="Inferenz fehlgeschlagen",
+        )
+        clock = [10.0]
+
+        class FakeStopEvent:
+            def is_set(self):
+                return clock[0] >= 13
+
+            def wait(self, _seconds):
+                clock[0] += 1
+
+        runtime.stop_event = FakeStopEvent()
+        with patch("app.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+            runtime, "perform_auto_ptz", return_value=True
+        ), patch.object(runtime, "auto_goto_preset") as preset:
+            runtime.auto_follow_loop()
+        preset.assert_not_called()
+        self.assertIn("Erkennung", runtime.state.follow_state)
+
+    def test_motion_failure_attempts_stop_and_reports_stop_failure(self):
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", onvif_host="camera",
+        ))
+        runtime.selected_target_id = 1
+        runtime.update_state(
+            follow_enabled=True, connected=True, width=640, height=480,
+            targets=[{"id": 1, "x": 0, "y": 0, "w": 80, "h": 480}],
+            detection_last_at=1, detection_frame_received_at=10,
+        )
+        runtime.stop_event = Mock()
+        runtime.stop_event.is_set.side_effect = [False, True]
+        with patch("app.time.monotonic", return_value=10), patch.object(
+            runtime, "perform_auto_ptz",
+            side_effect=[TimeoutError("Bewegung offline"), TimeoutError("Stopp offline")],
+        ) as move, self.assertLogs(app.LOGGER, level="ERROR"):
+            runtime.auto_follow_loop()
+        self.assertEqual(move.call_count, 2)
+        self.assertEqual(move.call_args_list[1].kwargs, {"stop": True})
+        self.assertFalse(runtime.state.follow_enabled)
+        self.assertIn("Stopp offline", runtime.state.follow_error)
+
+    def test_freshness_limit_adapts_to_detection_interval(self):
+        profile = app.CameraProfile(id="camera", name="Kamera", detection_interval_ms=2000)
+        self.assertTrue(app.detection_is_fresh(profile, 1, 10, "", 13.9))
+        self.assertFalse(app.detection_is_fresh(profile, 1, 10, "", 14.1))
+
     def test_tracking_slows_near_tolerance_and_respects_maximum(self):
         speeds = []
         for center_x in (396, 450, 640):
@@ -239,7 +446,10 @@ class FollowLogicTests(unittest.TestCase):
 
         self.assertLess(commands[0]["pan"], 0)
         self.assertEqual(commands[0]["zoom"], -0.07)
-        self.assertIn({"pan": 0, "tilt": 0, "zoom": -0.07}, commands)
+        self.assertTrue(any(
+            command.get("pan") == 0 and command.get("tilt") == 0
+            and command.get("zoom") == -0.07 for command in commands
+        ))
         self.assertEqual(commands[-1], {"stop": True})
 
     def test_nearby_target_uses_shorter_pulse_even_at_minimum_speed(self):
@@ -339,7 +549,7 @@ class FollowLogicTests(unittest.TestCase):
         runtime.update_state(
             follow_enabled=True, connected=True, width=640, height=360,
             targets=[{"id": 1, "x": 0, "y": 50, "w": 80, "h": 160}],
-            detection_last_at=1,
+            detection_last_at=1, detection_frame_received_at=app.time.monotonic(),
         )
         selection_history = []
         samples = [
@@ -360,7 +570,8 @@ class FollowLogicTests(unittest.TestCase):
                 selection_history.append(runtime.selected_target_id)
                 if self.index < len(samples):
                     runtime.update_state(
-                        targets=samples[self.index], detection_last_at=self.index + 2
+                        targets=samples[self.index], detection_last_at=self.index + 2,
+                        detection_frame_received_at=app.time.monotonic(),
                     )
                 self.index += 1
 
@@ -401,7 +612,7 @@ class FollowLogicTests(unittest.TestCase):
         runtime.update_state(
             follow_enabled=True, connected=True, width=640, height=360,
             targets=[{"id": 1, "x": 0, "y": 50, "w": 80, "h": 160}],
-            detection_last_at=1,
+            detection_last_at=1, detection_frame_received_at=10,
         )
         clock = [10.0]
         events = []
@@ -421,7 +632,8 @@ class FollowLogicTests(unittest.TestCase):
                 clock[0] += 1.1
                 if self.index < len(samples):
                     runtime.update_state(
-                        targets=samples[self.index], detection_last_at=self.index + 2
+                        targets=samples[self.index], detection_last_at=self.index + 2,
+                        detection_frame_received_at=clock[0],
                     )
                 self.index += 1
 
@@ -429,7 +641,7 @@ class FollowLogicTests(unittest.TestCase):
             events.append("stop" if kwargs.get("stop") else "move")
             return True
 
-        def preset(_token):
+        def preset(_token, **_kwargs):
             events.append("preset")
             return True
 
@@ -578,7 +790,7 @@ class FollowLogicTests(unittest.TestCase):
         runtime.update_state(
             follow_enabled=True, connected=True, width=640, height=480,
             targets=[{"id": 1, "x": 0, "y": 0, "w": 100, "h": 480}],
-            detection_last_at=1,
+            detection_last_at=1, detection_frame_received_at=10,
         )
         clock = [10.0]
         detections = iter([(10.3, 2), (10.85, 3)])
@@ -592,7 +804,10 @@ class FollowLogicTests(unittest.TestCase):
             def wait(self, seconds):
                 clock[0] += seconds
                 if next_detection[0] and clock[0] >= next_detection[0][0]:
-                    runtime.update_state(detection_last_at=next_detection[0][1])
+                    runtime.update_state(
+                        detection_last_at=next_detection[0][1],
+                        detection_frame_received_at=clock[0],
+                    )
                     next_detection[0] = next(detections, None)
 
         def send(**kwargs):
