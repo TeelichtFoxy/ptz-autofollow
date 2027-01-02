@@ -38,6 +38,25 @@ fi
 tar -xf "$work/ffmpeg.tar.xz" -C "$work"
 tar -xzf "$work/srt.tar.gz" -C "$work"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$openssl_root/lib/pkgconfig"
+cuda_options=()
+case "$(uname -s)" in
+    MINGW*|UCRT*)
+        curl --fail --location --retry 3 \
+            https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n12.1.14.0 \
+            -o "$work/nv-codec-headers.tar.gz"
+        printf '%s  %s\n' \
+            2fefaa227d2a3b4170797796425a59d1dd2ed5fd231db9b4244468ba327acd0b \
+            "$work/nv-codec-headers.tar.gz" | sha256sum -c -
+        tar -xzf "$work/nv-codec-headers.tar.gz" -C "$work"
+        make -C "$work/nv-codec-headers-n12.1.14.0" PREFIX="$prefix" install
+        cuda_options=(
+            --enable-ffnvcodec --enable-cuda --enable-cuda-llvm --enable-nvdec
+            --enable-hwaccel=h264_nvdec,hevc_nvdec
+            --enable-filter=scale_cuda,hwdownload
+            --nvccflags=-O2\ --cuda-gpu-arch=sm_52
+        )
+        ;;
+esac
 cmake -S "$work/srt-1.5.7" -B "$work/srt-build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" \
@@ -59,7 +78,8 @@ cmake --install "$work/srt-build"
         --enable-demuxer=mpegts,flv,sdp,concat,rtsp \
         --enable-muxer=image2pipe,mpegts \
         --enable-decoder=h264,hevc --enable-encoder=ppm \
-        --enable-parser=h264,hevc --enable-filter=format,scale
+        --enable-parser=h264,hevc --enable-filter=format,scale \
+        "${cuda_options[@]}"
     make -j4
     make install
 )
@@ -110,4 +130,10 @@ cp "$work/srt-1.5.7/LICENSE" "$output/licenses/SRT-MPL-2.0.txt"
 cp "$openssl_license" "$output/licenses/OpenSSL.txt"
 cp "$work/ffmpeg.tar.xz" "$output/source/ffmpeg-9.1.tar.xz"
 cp "$work/srt.tar.gz" "$output/source/srt-1.5.7.tar.gz"
+if [ -f "$work/nv-codec-headers.tar.gz" ]; then
+    cp "$work/nv-codec-headers.tar.gz" "$output/source/nv-codec-headers-n12.1.14.0.tar.gz"
+    mkdir -p "$output/licenses/nv-codec-headers"
+    cp "$work"/nv-codec-headers-n12.1.14.0/include/ffnvcodec/*.h \
+        "$output/licenses/nv-codec-headers/"
+fi
 cp packaging/build_ffmpeg.sh packaging/bundle_macos_ffmpeg.py "$output/source/"

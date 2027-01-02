@@ -15,6 +15,95 @@ import app
 
 
 class CameraProfileTests(unittest.TestCase):
+    def test_video_device_persists_and_old_updates_do_not_reset_it(self):
+        gpu = "cuda:GPU-12345678-1234-1234-1234-123456789abc"
+        profiles = []
+
+        def mutate(change):
+            profiles[:] = change(profiles)
+
+        async def exercise():
+            created = await app.create_camera(app.CameraProfileInput(
+                name="Kamera", rtsp_url="rtsp://camera/live", video_device=gpu
+            ))
+            await app.update_camera(created["id"], app.CameraProfileInput(name="Kamera"))
+            self.assertEqual(profiles[0].video_device, gpu)
+            with self.assertRaises(HTTPException) as error:
+                await app.update_camera(created["id"], app.CameraProfileInput(
+                    name="Kamera", rtsp_url="rtmp://camera/live"
+                ))
+            self.assertEqual(error.exception.status_code, 422)
+            self.assertEqual(profiles[0].video_device, gpu)
+
+        with patch.object(app, "vault_unlocked", True), patch.object(app, "mutate_camera_profiles", mutate):
+            asyncio.run(exercise())
+
+    def test_video_device_enumeration_uses_stable_gpu_uuids(self):
+        gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app.sys, "platform", "win32"),
+            patch.object(app, "nvidia_devices", return_value=[
+                {"index": "1", "name": "RTX 3060", "uuid": gpu},
+                {"index": "0", "name": "Invalid", "uuid": ""},
+            ]),
+        ):
+            result = asyncio.run(app.get_video_devices())
+        self.assertEqual([device["id"] for device in result["devices"]], ["cpu", f"cuda:{gpu}"])
+        self.assertIn("GPU 1", result["devices"][1]["name"])
+
+    def test_gpu_stream_failure_stops_until_explicit_retry(self):
+        gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+        runtime = app.CameraRuntime(app.CameraProfile(
+            id="camera", name="Kamera", rtsp_url="rtsp://camera/live", video_device=f"cuda:{gpu}"
+        ))
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.read_with_timestamp.return_value = (False, None, 0)
+        capture.error = "NVIDIA-Videodekodierung fehlgeschlagen"
+        runtime.capture = capture
+        thread = threading.Thread(target=runtime.capture_loop)
+        with (
+            patch.object(app, "vault_unlocked", True),
+            patch.object(app, "get_camera_runtime", return_value=runtime),
+            patch.object(runtime, "open_capture", return_value=None) as open_capture,
+        ):
+            thread.start()
+            try:
+                self.assertTrue(runtime.video_stopped.wait(timeout=2))
+                time.sleep(0.3)
+                open_capture.assert_not_called()
+                self.assertFalse(runtime.snapshot()["connected"])
+                self.assertIn("NVIDIA", runtime.snapshot()["error"])
+                asyncio.run(app.retry_camera_video("camera"))
+                deadline = time.monotonic() + 2
+                while not open_capture.called and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                open_capture.assert_called_once_with("rtsp://camera/live", f"cuda:{gpu}")
+            finally:
+                runtime.stop_event.set()
+                thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+
+    def test_changing_video_device_stops_old_capture_and_invalidates_detection(self):
+        profile = app.CameraProfile(id="camera", name="Kamera", rtsp_url="rtsp://camera/live")
+        runtime = app.CameraRuntime(profile)
+        runtime.capture = Mock()
+        capture = runtime.capture
+        runtime.video_stopped.set()
+        runtime.state.connected = True
+        runtime.state.follow_enabled = True
+        runtime.state.targets = [{"id": 1}]
+        updated = profile.model_copy(update={
+            "video_device": "cuda:GPU-12345678-1234-1234-1234-123456789abc"
+        })
+        runtime.update_profile(updated)
+        capture.release.assert_called_once()
+        self.assertFalse(runtime.video_stopped.is_set())
+        self.assertFalse(runtime.state.connected)
+        self.assertEqual(runtime.state.targets, [])
+        self.assertGreater(runtime.detection_generation, 0)
+
     def test_slow_profile_update_does_not_hold_camera_registry_lock(self):
         profile = app.CameraProfile(id="camera", name="Kamera")
         runtime = Mock()

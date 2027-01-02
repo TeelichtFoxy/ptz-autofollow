@@ -23,6 +23,45 @@ from yolo_filter import YoloScoreFilter, load_native_filter
 
 
 class InferenceDeviceTests(unittest.TestCase):
+    def test_worker_process_limits_cuda_visibility_to_selected_uuid(self):
+        gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+        process = Mock()
+        process.poll.return_value = 0
+        with patch("cuda_inference.subprocess.Popen", return_value=process) as popen:
+            worker = CudaWorkerNet("worker.exe", "model.onnx", 0, visible_device=gpu)
+            try:
+                self.assertEqual(popen.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], gpu)
+            finally:
+                worker.close()
+
+    def test_windows_worker_maps_selected_nvidia_index_to_physical_uuid(self):
+        gpu = "GPU-12345678-1234-1234-1234-123456789abc"
+        worker_path = Path("worker.exe")
+        model_path = Path("model.onnx")
+        created = []
+
+        class FakeWorker:
+            def __init__(self, executable, model, device_index, visible_device=None):
+                created.append((executable, model, device_index, visible_device))
+
+            def close(self):
+                pass
+
+        detector = app.Detector()
+        with (
+            patch.object(app.sys, "platform", "win32"),
+            patch.object(app, "inference_device", "cuda:1"),
+            patch.object(app, "ensure_inference_device_available"),
+            patch.object(app, "load_model_file", return_value=model_path),
+            patch.object(app, "cuda_worker_path", return_value=worker_path),
+            patch.object(app, "CudaWorkerNet", FakeWorker),
+            patch.object(app, "nvidia_devices", return_value=[
+                {"index": "1", "name": "RTX", "uuid": gpu},
+            ]),
+        ):
+            detector.ensure_models("full_body", "yolo11n")
+        self.assertEqual(created, [(worker_path, model_path, 0, gpu)])
+
     def test_native_size_detection_skips_redundant_resize(self):
         frame = np.random.default_rng(42).integers(
             0, 256, (480, 640, 3), dtype=np.uint8

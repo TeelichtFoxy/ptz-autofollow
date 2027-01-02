@@ -78,6 +78,25 @@ class NativeInteractionTests(unittest.TestCase):
         tile.set_frame(frame, 17.0)
         self.assertAlmostEqual(tile._latency_values(17.01)[1], 10)
 
+    def test_video_device_is_kept_per_camera_and_failed_stream_can_be_retried(self):
+        self._show_cameras()
+        gpu = "cuda:GPU-12345678-1234-1234-1234-123456789abc"
+        self.window.video_device.addItem("NVIDIA GPU 1", gpu)
+        self.window.camera_profiles[0]["video_device"] = gpu
+        self.window.camera_profiles[0]["video_stopped"] = True
+        self.window._load_selected_camera()
+        self.window._update_selected_status()
+        self.assertEqual(self.window.video_device.currentData(), gpu)
+        self.assertTrue(self.window.video_retry_button.isEnabled())
+        with patch.object(self.window.api, "request") as request:
+            self.window.retry_camera_video()
+        self.assertEqual(
+            request.call_args.args[:3], ("POST", "/api/cameras/first/video/retry", {})
+        )
+        self.window.selected_camera_id = "second"
+        self.window._load_selected_camera()
+        self.assertEqual(self.window.video_device.currentData(), "cpu")
+
     def test_target_click_uses_boxes_from_the_displayed_frame(self):
         self._show_cameras()
         tile = self.window.camera_tiles["first"]

@@ -29,7 +29,7 @@ def cuda_worker_path(resource_path):
 
 
 class CudaWorkerNet:
-    def __init__(self, executable, model_path, device_index):
+    def __init__(self, executable, model_path, device_index, visible_device=None):
         self.input = None
         self.output_names = None
         self.closed = threading.Event()
@@ -42,6 +42,8 @@ class CudaWorkerNet:
         self.listener.setblocking(False)
         env = os.environ.copy()
         env["PTZ_CUDA_IPC_TOKEN"] = self.token.hex()
+        if visible_device is not None:
+            env["CUDA_VISIBLE_DEVICES"] = visible_device
         try:
             self.process = subprocess.Popen(
                 [

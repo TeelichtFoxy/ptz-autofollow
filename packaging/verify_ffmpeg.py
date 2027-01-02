@@ -32,6 +32,11 @@ checks = (
     ("-demuxers", {"concat", "sdp", "flv", "mpegts"}),
     ("-encoders", {"ppm"}),
 )
+if os.name == "nt":
+    checks += (
+        ("-hwaccels", {"cuda"}),
+        ("-filters", {"scale_cuda", "hwdownload"}),
+    )
 for option, expected in checks:
     missing = expected - set(available(option).split())
     if missing:

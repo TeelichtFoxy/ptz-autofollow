@@ -1,12 +1,15 @@
 import base64
 import binascii
+import ctypes
 import functools
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import cv2
@@ -15,6 +18,42 @@ import numpy as np
 
 MAX_SDP_BYTES = 16_384
 MAX_FRAME_PIXELS = 33_554_432
+GPU_UUID_PATTERN = r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+
+def cuda_device_ordinal(device_uuid):
+    try:
+        driver = ctypes.CDLL("nvcuda.dll")
+        init = driver.cuInit
+        count_devices = driver.cuDeviceGetCount
+        get_device = driver.cuDeviceGet
+        get_uuid = getattr(driver, "cuDeviceGetUuid_v2", None) or driver.cuDeviceGetUuid
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError("NVIDIA-CUDA-Treiber konnte nicht geladen werden") from exc
+    init.argtypes = [ctypes.c_uint]
+    count_devices.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get_device.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    uuid_bytes = ctypes.c_ubyte * 16
+    get_uuid.argtypes = [ctypes.POINTER(uuid_bytes), ctypes.c_int]
+    for function in (init, count_devices, get_device, get_uuid):
+        function.restype = ctypes.c_int
+
+    def check(code):
+        if code != 0:
+            raise RuntimeError(f"NVIDIA-GPU-Abfrage fehlgeschlagen (CUDA-Fehler {code})")
+
+    check(init(0))
+    count = ctypes.c_int()
+    check(count_devices(ctypes.byref(count)))
+    expected = uuid.UUID(device_uuid.removeprefix("GPU-")).bytes
+    for ordinal in range(count.value):
+        device = ctypes.c_int()
+        identifier = uuid_bytes()
+        check(get_device(ctypes.byref(device), ordinal))
+        check(get_uuid(ctypes.byref(identifier), device.value))
+        if bytes(identifier) == expected:
+            return ordinal
+    raise RuntimeError("Die ausgewählte NVIDIA-GPU ist für CUDA nicht verfügbar")
 
 
 def ffmpeg_path(resource_path):
@@ -85,10 +124,12 @@ def stream_input(url):
             raise ValueError("Ungültige RTP-SDP-Konfiguration")
         return "sdp", data
     scheme = url.partition("://")[0].lower()
-    if scheme not in {"rtmp", "srt"}:
+    if scheme not in {"rtmp", "rtsp", "srt"}:
         raise ValueError("Nicht unterstütztes Stream-Protokoll")
     escaped = url.replace("'", "'\\''")
     options = "option rtmp_enhanced_codecs hvc1,avc1\n" if scheme == "rtmp" else ""
+    if scheme == "rtsp":
+        options = "option rtsp_transport tcp\noption timeout 5000000\n"
     return "concat", f"ffconcat version 1.0\nfile '{escaped}'\n{options}".encode()
 
 
@@ -133,13 +174,19 @@ def read_frame(stream):
 
 
 class FFmpegStreamCapture:
-    def __init__(self, executable, url):
+    def __init__(self, executable, url, cuda_device=None):
         input_format, input_data = stream_input(url)
         required_protocol = "rtp" if input_format == "sdp" else url.partition("://")[0]
-        if required_protocol not in supported_protocols(executable):
+        if required_protocol != "rtsp" and required_protocol not in supported_protocols(executable):
             raise RuntimeError(
                 f"Das verwendete FFmpeg unterstützt {required_protocol.upper()} nicht"
             )
+        if cuda_device is not None and (
+            required_protocol != "rtsp"
+            or not re.fullmatch(GPU_UUID_PATTERN, cuda_device)
+        ):
+            raise ValueError("NVIDIA-Videodekodierung unterstützt nur RTSP und gültige GPU-IDs")
+        ordinal = cuda_device_ordinal(cuda_device) if cuda_device is not None else None
         command = [
             executable,
             "-hide_banner",
@@ -147,6 +194,14 @@ class FFmpegStreamCapture:
             "-loglevel", "error",
             "-protocol_whitelist", "file,pipe,udp,tcp,rtp,rtmp,srt",
         ]
+        if cuda_device is not None:
+            command.extend((
+                "-init_hw_device", f"cuda=ptz:{ordinal}",
+                "-filter_hw_device", "ptz",
+                "-hwaccel", "cuda",
+                "-hwaccel_device", "ptz",
+                "-hwaccel_output_format", "cuda",
+            ))
         if input_format == "concat":
             command.extend(("-safe", "0"))
         command.extend((
@@ -155,11 +210,16 @@ class FFmpegStreamCapture:
             "-an",
             "-sn",
             "-dn",
+        ))
+        if cuda_device is not None:
+            command.extend(("-vf", "scale_cuda=format=rgb0,hwdownload,format=rgb0,format=rgb24"))
+        command.extend((
             "-fps_mode", "passthrough",
             "-c:v", "ppm",
             "-f", "image2pipe",
             "pipe:1",
         ))
+        env = ffmpeg_environment(executable)
         try:
             self.process = subprocess.Popen(
                 command,
@@ -167,7 +227,7 @@ class FFmpegStreamCapture:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
-                env=ffmpeg_environment(executable),
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except OSError as exc:
@@ -180,6 +240,7 @@ class FFmpegStreamCapture:
         self.consumed = 0
         self.failed = False
         self.error = ""
+        self.cuda_device = cuda_device
         self.fps = 0.0
         self.release_lock = threading.Lock()
         try:
@@ -217,7 +278,11 @@ class FFmpegStreamCapture:
                     self.condition.notify_all()
         except (EOFError, OSError, ValueError, cv2.error):
             if not self.stop_event.is_set():
-                self.error = "Videostream unterbrochen oder FFmpeg konnte ihn nicht öffnen"
+                self.error = (
+                    "NVIDIA-Videodekodierung fehlgeschlagen oder RTSP-Stream unterbrochen"
+                    if self.cuda_device is not None
+                    else "Videostream unterbrochen oder FFmpeg konnte ihn nicht öffnen"
+                )
         finally:
             with self.condition:
                 self.failed = True
@@ -233,6 +298,9 @@ class FFmpegStreamCapture:
                 self.consumed = self.sequence
                 return True, self.frame, self.received_at
             if self.failed or self.stop_event.is_set() or self.sequence:
+                return False, None, 0.0
+            if self.cuda_device is not None:
+                self.error = "Kein Bild von NVIDIA-Videodekodierung oder RTSP-Stream erhalten"
                 return False, None, 0.0
             return None, None, 0.0
 

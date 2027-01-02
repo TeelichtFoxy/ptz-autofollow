@@ -1,12 +1,14 @@
 import asyncio
 import base64
 import binascii
+import csv
 import functools
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import secrets
 import ssl
 import subprocess
@@ -41,7 +43,7 @@ from director import (
 from cuda_inference import CudaWorkerNet, cuda_worker_path
 from calibration import CalibrationError, CameraCalibration
 from remote_api import RemoteApiServer
-from stream_capture import FFmpegStreamCapture, ffmpeg_path
+from stream_capture import FFmpegStreamCapture, GPU_UUID_PATTERN, ffmpeg_path
 from yolo_filter import YoloScoreFilter
 
 os.environ.setdefault(
@@ -221,6 +223,7 @@ class CameraProfile(BaseModel):
     id: str
     name: str = Field(min_length=1, max_length=64)
     rtsp_url: str = ""
+    video_device: str = Field(default="cpu", pattern=rf"^(cpu|cuda:{GPU_UUID_PATTERN})$")
     onvif_host: str = ""
     onvif_port: int = Field(default=80, ge=1, le=65535)
     onvif_username: str = ""
@@ -249,6 +252,7 @@ class CameraProfile(BaseModel):
 class CameraProfileInput(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     rtsp_url: str = ""
+    video_device: str | None = Field(default=None, pattern=rf"^(cpu|cuda:{GPU_UUID_PATTERN})$")
     onvif_host: str = ""
     onvif_port: int = Field(default=80, ge=1, le=65535)
     onvif_username: str = ""
@@ -876,6 +880,7 @@ async def list_cameras():
                 "id": profile.id,
                 "name": profile.name,
                 "rtsp_saved": bool(profile.rtsp_url),
+                "video_device": profile.video_device,
                 "stream_protocol": stream_protocol(profile.rtsp_url),
                 "stream_mode": srt_mode(profile.rtsp_url),
                 "onvif_host": profile.onvif_host,
@@ -982,6 +987,8 @@ async def create_camera(config: CameraProfileInput):
             "onvif_password": config.onvif_password,
         },
     )
+    if profile.video_device != "cpu" and stream_protocol(profile.rtsp_url) != "rtsp":
+        raise HTTPException(status_code=422, detail="NVIDIA-Videodekodierung unterstützt nur RTSP")
     def add_profile(profiles):
         if len(profiles) >= MAX_CAMERAS:
             raise HTTPException(
@@ -1013,6 +1020,7 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
             id=camera_id,
             name=config.name.strip(),
             rtsp_url=config.rtsp_url.strip() or current.rtsp_url,
+            video_device=config.video_device if config.video_device is not None else current.video_device,
             onvif_host=config.onvif_host.strip(),
             onvif_username=config.onvif_username.strip(),
             onvif_password=config.onvif_password or current.onvif_password,
@@ -1055,6 +1063,8 @@ async def update_camera(camera_id: str, config: CameraProfileInput):
             pan_pause_ms=config.pan_pause_ms if config.pan_pause_ms is not None else current.pan_pause_ms,
         )
         updated = CameraProfile.model_validate(values)
+        if updated.video_device != "cpu" and stream_protocol(updated.rtsp_url) != "rtsp":
+            raise HTTPException(status_code=422, detail="NVIDIA-Videodekodierung unterstützt nur RTSP")
         result = [updated if profile.id == camera_id else profile for profile in profiles]
         ensure_unique_vmix_inputs(result)
         return result
@@ -1113,6 +1123,19 @@ async def get_camera_status(camera_id: str):
     if not vault_unlocked:
         raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
     return get_camera_runtime(camera_id).snapshot()
+
+
+@app.post("/api/cameras/{camera_id}/video/retry")
+@camera_control_endpoint
+def retry_camera_video(camera_id: str):
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    runtime = get_camera_runtime(camera_id)
+    if not runtime.video_stopped.is_set():
+        raise HTTPException(status_code=409, detail="Die NVIDIA-Videodekodierung ist nicht gestoppt")
+    runtime.update_state(error="Videoverbindung wird erneut aufgebaut")
+    runtime.video_stopped.clear()
+    return {"ok": True}
 
 
 @app.post("/api/cameras/{camera_id}/target")
@@ -1485,6 +1508,22 @@ async def get_inference_settings():
     }
 
 
+@app.get("/api/video-devices")
+@worker_endpoint
+def get_video_devices():
+    if not vault_unlocked:
+        raise HTTPException(status_code=423, detail="Tresor zuerst entsperren")
+    devices = [{"id": "cpu", "name": "CPU"}]
+    if sys.platform == "win32":
+        for device in nvidia_devices():
+            if re.fullmatch(GPU_UUID_PATTERN, device["uuid"]):
+                devices.append({
+                    "id": f"cuda:{device['uuid']}",
+                    "name": f"NVIDIA · {device['name']} (GPU {device['index']})",
+                })
+    return {"devices": devices}
+
+
 @app.put("/api/inference")
 async def update_inference_settings(settings: InferenceSettings):
     if not vault_unlocked:
@@ -1699,6 +1738,33 @@ def create_face_detector():
     )
 
 
+def nvidia_devices():
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=2,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        LOGGER.warning("NVIDIA-Geräte konnten nicht abgefragt werden: %s", exc)
+        return []
+    if result.returncode != 0:
+        LOGGER.warning("NVIDIA-Geräte konnten nicht abgefragt werden")
+        return []
+    devices = []
+    for row in csv.reader(result.stdout.splitlines()):
+        if len(row) >= 2 and row[0].strip().isdigit():
+            devices.append({
+                "index": row[0].strip(),
+                "name": row[1].strip() or f"Gerät {row[0].strip()}",
+                "uuid": row[2].strip() if len(row) >= 3 else "",
+            })
+    return devices
+
+
 def available_inference_devices():
     devices = [{"id": "cpu", "name": "CPU"}]
     providers = set(ort.get_available_providers())
@@ -1711,28 +1777,15 @@ def available_inference_devices():
             ]
         )
     if "CUDAExecutionProvider" in providers or cuda_worker_path(resource_path):
-        names = []
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=2,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if result.returncode == 0:
-                names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        if not names and "CUDAExecutionProvider" in providers:
-            names = ["0,NVIDIA GPU"]
-        for fallback_index, entry in enumerate(names):
-            index_text, _, name = entry.partition(",")
-            index = index_text.strip() if index_text.strip().isdigit() else str(fallback_index)
-            label = name.strip() or f"Gerät {index}"
+        nvidia = nvidia_devices()
+        if not nvidia and "CUDAExecutionProvider" in providers:
+            nvidia = [{"index": "0", "name": "NVIDIA GPU", "uuid": ""}]
+        for device in nvidia:
             devices.append(
-                {"id": f"cuda:{index}", "name": f"NVIDIA · {label}"}
+                {
+                    "id": f"cuda:{device['index']}",
+                    "name": f"NVIDIA · {device['name']} (GPU {device['index']})",
+                }
             )
     if "DmlExecutionProvider" in providers:
         devices.append(
@@ -1858,8 +1911,15 @@ class Detector:
                 raise ValueError(f"Unbekanntes Personenmodell: {selected_person_model_id}")
             model_path = load_model_file(selected_person_model_id)
             worker = cuda_worker_path(resource_path) if device.startswith("cuda:") else None
-            if worker and "CUDAExecutionProvider" not in ort.get_available_providers():
-                loaded_net = CudaWorkerNet(worker, model_path, int(device.partition(":")[2]))
+            if worker and (sys.platform == "win32" or "CUDAExecutionProvider" not in ort.get_available_providers()):
+                index = device.partition(":")[2]
+                if sys.platform == "win32":
+                    selected = next((item for item in nvidia_devices() if item["index"] == index), None)
+                    if not selected or not re.fullmatch(GPU_UUID_PATTERN, selected["uuid"]):
+                        raise RuntimeError("Die eindeutige NVIDIA-GPU-Kennung konnte nicht ermittelt werden")
+                    loaded_net = CudaWorkerNet(worker, model_path, 0, visible_device=selected["uuid"])
+                else:
+                    loaded_net = CudaWorkerNet(worker, model_path, int(index))
             else:
                 loaded_net = OnnxRuntimeNet(model_path, device)
             with self.resource_lock:
@@ -2496,6 +2556,7 @@ class CameraRuntime:
         self.ptz_cache_key = None
         self.ptz_cache_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.video_stopped = threading.Event()
         self.calibration = CameraCalibration(self)
         self.threads = []
 
@@ -2528,8 +2589,12 @@ class CameraRuntime:
             profile.onvif_username,
             profile.onvif_password,
         )
-        detection_changed = (
+        video_changed = (
             old.rtsp_url != profile.rtsp_url
+            or old.video_device != profile.video_device
+        )
+        detection_changed = (
+            video_changed
             or old.tracking_mode != profile.tracking_mode
             or old.person_model_id != profile.person_model_id
         )
@@ -2544,7 +2609,8 @@ class CameraRuntime:
             self.profile = profile
         if detection_changed:
             self.invalidate_detection()
-        if old.rtsp_url != profile.rtsp_url:
+        if video_changed:
+            self.video_stopped.clear()
             with self.capture_lock:
                 if self.capture is not None:
                     self.capture.release()
@@ -2668,6 +2734,7 @@ class CameraRuntime:
             "name": profile.name,
             **status,
             "rtsp_configured": bool(profile.rtsp_url),
+            "video_stopped": self.video_stopped.is_set(),
             "onvif_configured": bool(profile.onvif_host),
             "tracking_mode": profile.tracking_mode,
             "detection_interval_ms": profile.detection_interval_ms,
@@ -2810,13 +2877,19 @@ class CameraRuntime:
                 self.selected_target_id = target["id"]
                 return target.copy()
 
-    def open_capture(self, url):
+    def open_capture(self, url, video_device="cpu"):
         if not url:
             self.update_state(connected=False, error="Videoquelle nicht konfiguriert")
             return None
-        if stream_protocol(url) in {"rtmp", "srt", "sdp"}:
+        if video_device != "cpu" and sys.platform != "win32":
+            self.update_state(connected=False, error="NVIDIA-Videodekodierung ist nur unter Windows verfügbar")
+            return None
+        if video_device != "cpu" or stream_protocol(url) in {"rtmp", "srt", "sdp"}:
             try:
-                new_capture = FFmpegStreamCapture(ffmpeg_path(resource_path), url)
+                new_capture = FFmpegStreamCapture(
+                    ffmpeg_path(resource_path), url,
+                    cuda_device=video_device.removeprefix("cuda:") if video_device != "cpu" else None,
+                )
             except (RuntimeError, ValueError) as exc:
                 LOGGER.error("Videoverbindung konnte nicht gestartet werden: %s", exc)
                 self.update_state(connected=False, error=str(exc))
@@ -2860,16 +2933,25 @@ class CameraRuntime:
                 self.update_state(connected=False, error="Videoquelle nicht konfiguriert")
                 time.sleep(0.5)
                 continue
+            if self.video_stopped.is_set():
+                self.stop_event.wait(0.25)
+                continue
             with self.capture_lock:
                 current_capture = self.capture
                 is_open = current_capture is not None and current_capture.isOpened()
             if not is_open:
                 now = time.time()
                 if now >= reconnect_at:
-                    new_capture = self.open_capture(profile.rtsp_url)
+                    new_capture = self.open_capture(profile.rtsp_url, profile.video_device)
                     with self.capture_lock:
-                        if profile.rtsp_url == self.get_profile().rtsp_url:
+                        current_profile = self.get_profile()
+                        if (
+                            profile.rtsp_url == current_profile.rtsp_url
+                            and profile.video_device == current_profile.video_device
+                        ):
                             self.capture = new_capture
+                            if new_capture is None and profile.video_device != "cpu":
+                                self.video_stopped.set()
                         elif new_capture is not None:
                             new_capture.release()
                     reconnect_at = now + 3
@@ -2879,6 +2961,9 @@ class CameraRuntime:
             if ok is None:
                 continue
             if not ok:
+                with self.capture_lock:
+                    if self.capture is not current_capture:
+                        continue
                 self.invalidate_detection()
                 self.update_state(
                     connected=False,
@@ -2901,6 +2986,8 @@ class CameraRuntime:
                     current_capture.release()
                     if self.capture is current_capture:
                         self.capture = None
+                        if profile.video_device != "cpu":
+                            self.video_stopped.set()
                 reconnect_at = time.time() + 2
                 continue
 

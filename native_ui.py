@@ -671,6 +671,12 @@ class NativeWindow(QMainWindow):
         form_widget = QWidget()
         form = QFormLayout(form_widget)
         self.camera_name = QLineEdit()
+        self.video_device = QComboBox()
+        self.video_device.addItem("CPU", "cpu")
+        self.video_device.setToolTip(
+            "NVIDIA-Dekodierung und Farbkonvertierung sind experimentell und nur für RTSP unter Windows "
+            "verfügbar. Bei einem Fehler stoppt der Stream ohne CPU-Rückfall."
+        )
         self.stream_type = QComboBox()
         self.stream_type.addItem("RTSP", "rtsp")
         self.stream_type.addItem("RTMP", "rtmp")
@@ -724,6 +730,7 @@ class NativeWindow(QMainWindow):
         for label, widget in (
             ("Kameraname", self.camera_name),
             ("Videoquelle", self.stream_type),
+            ("Videodekodierung", self.video_device),
             ("Stream-URL", self.rtsp_url),
             ("Stream-Adresse", self.stream_address),
             ("Stream-Port", self.stream_port),
@@ -757,8 +764,11 @@ class NativeWindow(QMainWindow):
         delete_rtsp.clicked.connect(lambda: self.delete_camera_credential("rtsp"))
         delete_password = QPushButton("ONVIF-Passwort löschen")
         delete_password.clicked.connect(lambda: self.delete_camera_credential("onvif"))
+        self.video_retry_button = QPushButton("Videostream erneut verbinden")
+        self.video_retry_button.setEnabled(False)
+        self.video_retry_button.clicked.connect(self.retry_camera_video)
         for index, button in enumerate(
-            (save, self.delete_camera_button, reveal, delete_rtsp, delete_password)
+            (save, self.delete_camera_button, reveal, delete_rtsp, delete_password, self.video_retry_button)
         ):
             actions.addWidget(button, index // 2, index % 2)
         layout.addLayout(actions)
@@ -1044,6 +1054,7 @@ class NativeWindow(QMainWindow):
         self.inference_status.setWordWrap(True)
         refresh = QPushButton("Verfügbare Geräte erkennen")
         refresh.clicked.connect(self.load_inference_devices)
+        refresh.clicked.connect(self.load_video_devices)
         save = QPushButton("Rechengerät speichern")
         save.clicked.connect(self.save_inference_device)
         form.addRow("Personen-Erkennung", self.inference_device)
@@ -1154,6 +1165,7 @@ class NativeWindow(QMainWindow):
         self.frame_timer.start(33)
         self.load_models()
         self.load_inference_devices()
+        self.load_video_devices()
         self.load_director_settings()
         self.refresh_status()
 
@@ -1315,6 +1327,7 @@ class NativeWindow(QMainWindow):
             self.camera_name.clear()
             self.rtsp_url.clear()
             self.stream_type.setCurrentIndex(0)
+            self._select_video_device("cpu")
             self.onvif_host.clear()
             self.onvif_port.setValue(80)
             self.onvif_username.clear()
@@ -1328,6 +1341,7 @@ class NativeWindow(QMainWindow):
             self._load_follow_form({})
             return
         self.camera_name.setText(camera.get("name", ""))
+        self._select_video_device(camera.get("video_device", "cpu"))
         self.stream_type.setCurrentIndex(
             max(0, self.stream_type.findData(camera.get("stream_protocol", "rtsp")))
         )
@@ -1440,6 +1454,7 @@ class NativeWindow(QMainWindow):
         payload = {
             "name": self.camera_name.text().strip(),
             "rtsp_url": stream_url,
+            "video_device": self.video_device.currentData() or "cpu",
             "onvif_host": self.onvif_host.text().strip(),
             "onvif_port": self.onvif_port.value(),
             "onvif_username": self.onvif_username.text().strip(),
@@ -2214,6 +2229,42 @@ class NativeWindow(QMainWindow):
                 "Änderung noch nicht gespeichert. YuNet für Gesicht/Kopfausrichtung bleibt auf der CPU."
             )
 
+    def _select_video_device(self, device):
+        index = self.video_device.findData(device)
+        if index < 0:
+            self.video_device.addItem(f"{device} · derzeit nicht verfügbar", device)
+            index = self.video_device.findData(device)
+        self.video_device.setCurrentIndex(index)
+
+    def load_video_devices(self):
+        if not self.vault_unlocked:
+            return
+
+        def finished(data, error):
+            if error:
+                self.statusBar().showMessage(error, 8000)
+                return
+            selected = self.video_device.currentData() or "cpu"
+            self.video_device.clear()
+            for device in data["devices"]:
+                self.video_device.addItem(device["name"], device["id"])
+            self._select_video_device(selected)
+
+        self.api.request("GET", "/api/video-devices", callback=finished)
+
+    def retry_camera_video(self):
+        camera_id = self.selected_camera_id
+        if not camera_id:
+            return
+
+        def finished(_data, error):
+            self.statusBar().showMessage(
+                error or "Videostream wird erneut verbunden", 8000 if error else 4000
+            )
+            self.refresh_status()
+
+        self.api.request("POST", f"/api/cameras/{camera_id}/video/retry", {}, finished)
+
     def load_inference_devices(self):
         if not self.vault_unlocked:
             return
@@ -2362,6 +2413,7 @@ class NativeWindow(QMainWindow):
     def _update_selected_status(self):
         camera = self._selected_camera()
         if camera is None:
+            self.video_retry_button.setEnabled(False)
             self.rtsp_status.setText("Stream: getrennt")
             self.ptz_status.setText("PTZ: getrennt")
             self.tracker_status.setText("Tracker: keine Kamera")
@@ -2371,6 +2423,7 @@ class NativeWindow(QMainWindow):
                            self.calibration_apply, self.calibration_cancel):
                 button.setEnabled(False)
             return
+        self.video_retry_button.setEnabled(bool(camera.get("video_stopped")))
         calibration = camera.get("calibration", {})
         phase = calibration.get("phase", "idle")
         text = calibration.get("message") or "Kamera vorbereiten und Kalibrierung starten."

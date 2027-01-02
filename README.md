@@ -226,6 +226,34 @@ Prozess. Schreibvorgang und Antwort haben zusammen ein Zeitlimit von
 60 Sekunden; bei einem Fehler wird der Prozess beendet und die Erkennung
 meldet den Fehler. Beim nächsten Erkennungsversuch wird er neu gestartet.
 
+### Experimentelle NVIDIA-Videodekodierung
+
+Unter Windows lässt sich im Reiter **Kamera** für jede RTSP-Kamera bei
+„Videodekodierung“ die CPU oder eine erkannte NVIDIA-GPU auswählen und mit
+„Kamera speichern“ übernehmen. Diese Auswahl ist unabhängig vom Rechengerät
+für die Personenerkennung im Reiter **Leistung**. So können Video und Erkennung
+auf eine zweite GPU gelegt werden. Die Videoauswahl verwendet die dauerhafte
+GPU-Kennung; bei der Erkennung sind die angezeigten GPU-Nummern nach einer
+Hardwareänderung oder einem Neustart zu überprüfen.
+
+Der experimentelle NVIDIA-Pfad verwendet NVDEC für H.264/H.265 und konvertiert
+YUV auf der GPU nach RGB. Das Ergebnis wird für Vorschau und Erkennung in den
+Hauptspeicher übertragen; weitere Bildverarbeitung und Teile der
+Formatkonvertierung laufen weiterhin auf der CPU. RTSP wird dabei über TCP
+geöffnet. Andere Videoquellen verwenden weiterhin die CPU-Dekodierung.
+Voraussetzungen sind ein kompatibler NVIDIA-Treiber, `nvidia-smi` und ein
+FFmpeg-Bundle mit CUDA-, NVDEC- und `scale_cuda`-Unterstützung. Ein älteres
+Bundle wie das aus Beta 4 enthält diese Funktionen noch nicht.
+
+Wenn GPU oder Stream ausfallen, wird **nicht** automatisch auf die CPU
+gewechselt: Der Stream stoppt und zeigt einen Fehler. Nach Behebung kann
+„Videostream erneut verbinden“ verwendet oder die CPU ausgewählt werden.
+Auto-Follow erhält ohne Video keine neuen Erkennungen und versucht die
+PTZ-Bewegung zu stoppen. Bei Verbindungsverlust kann auch dieser Stopp
+fehlschlagen. Die Funktion wurde noch nicht mit einer NVIDIA-GPU oder echten
+Kameras getestet; GPU-Auslastung, Bildqualität, Latenz und CPU-Ersparnis müssen
+vor einem Liveeinsatz unter Aufsicht gemessen werden.
+
 Die Vorschau jeder Kamera zeigt außerdem die ONVIF-Rundlaufzeit: die Dauer
 einer `GetStatus`-Anfrage vom Programm zur Kamera und zurück. Die Prüfung
 erfolgt alle zehn Sekunden über eine separate Verbindung, damit sie PTZ-Befehle
@@ -460,7 +488,9 @@ weiter oben.
 
 Die gebündelten FFmpeg-, SRT- und OpenSSL-Komponenten haben eigene Lizenzen.
 Die Installer enthalten deren Lizenzhinweise sowie die verwendeten
-FFmpeg- und SRT-Quellarchive im `ffmpeg`-Verzeichnis. Die Bedingungen des
+FFmpeg- und SRT-Quellarchive im `ffmpeg`-Verzeichnis. Das Windows-Bundle
+enthält zusätzlich die NVIDIA-Codec-Header mit ihren Lizenzhinweisen und
+ihrem Quellarchiv. Die Bedingungen des
 Projektcodes ändern diese Drittanbieter-Lizenzen nicht.
 
 Die App bindet sich standardmäßig nur an `127.0.0.1`. Das Tresor-Master-
