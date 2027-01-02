@@ -67,6 +67,7 @@ cmake --install "$work/srt-build"
 
 (
     cd "$work/ffmpeg-9.1"
+    # Bash 3.2 treats an empty array as unset under nounset.
     ./configure \
         --prefix="$prefix" \
         --extra-cflags="-I$prefix/include" \
@@ -79,7 +80,7 @@ cmake --install "$work/srt-build"
         --enable-muxer=image2pipe,mpegts \
         --enable-decoder=h264,hevc --enable-encoder=ppm \
         --enable-parser=h264,hevc --enable-filter=format,scale \
-        "${cuda_options[@]}"
+        "${cuda_options[@]+"${cuda_options[@]}"}"
     make -j4
     make install
 )
