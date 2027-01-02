@@ -41,6 +41,20 @@ class SceneMotionTests(unittest.TestCase):
         with self.assertRaises(CalibrationError):
             scene_motion(self.reference, self.points, np.zeros_like(self.frame))
 
+    def test_simulated_camera_zoom_survives_subpixel_position_drift(self):
+        frame = SimulatedCamera().frame
+        for x, y in ((-2.0, -0.5), (-1.75, 0.5), (1.25, -0.75)):
+            with self.subTest(x=x, y=y):
+                initial = cv2.getRotationMatrix2D((160, 120), 0, 1)
+                initial[:, 2] += [x, y]
+                reference, points = image_features(cv2.warpAffine(frame, initial, (320, 240)))
+                zoomed = cv2.getRotationMatrix2D((160, 120), 0, 0.976)
+                zoomed[:, 2] += [x, y]
+                _, _, scale = scene_motion(
+                    reference, points, cv2.warpAffine(frame, zoomed, (320, 240))
+                )
+                self.assertAlmostEqual(scale, 0.976, delta=0.003)
+
     def test_pulse_measures_video_delay_and_rejects_no_motion(self):
         samples = []
         for index in range(22):
@@ -77,8 +91,14 @@ class SimulatedCamera:
             connected=True, detection_error="", width=320, height=240,
             detection_frame_received_at=0, targets=[],
         )
-        texture = np.random.default_rng(42).integers(0, 256, (240, 320), dtype=np.uint8)
-        self.frame = cv2.GaussianBlur(texture, (5, 5), 1)
+        rng = np.random.default_rng(42)
+        texture = np.full((240, 320), 100, dtype=np.uint8)
+        for _ in range(150):
+            x, y = int(rng.integers(8, 312)), int(rng.integers(8, 232))
+            size, value = int(rng.integers(3, 9)), int(rng.integers(25, 236))
+            cv2.rectangle(texture, (x - size, y - size), (x + size, y + size), value, -1)
+            cv2.circle(texture, (x, y), int(rng.integers(1, 3)), 255 - value, -1)
+        self.frame = cv2.GaussianBlur(texture, (3, 3), 0.7)
         self.history = [(time.monotonic() - 1, 0.0, 0.0, 0.0)]
         self.commands = []
         self.preset_returns = []
